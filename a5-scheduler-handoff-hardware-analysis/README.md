@@ -1,6 +1,6 @@
 # A5 调度交接 L2 泳道图
 
-[阅读主报告《A5 动态调度的代价与 PGO 日历的交接下限》](a5-scheduler-handoff-hardware-analysis.zh.md)
+[阅读主报告《A5 上两个 kernel 之间的调度耗时》](a5-scheduler-handoff-hardware-analysis.zh.md)
 
 | 案例 | 动态 HBG | 动态 Percounter | PGO 日历 |
 | --- | --- | --- | --- |
