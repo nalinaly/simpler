@@ -419,6 +419,16 @@ Blocks. Use separate roots for overlapping rounds. A safe loop keeps its address
 and counter IDs. Views can share an ID if their readers match in every round.
 For `q` bytes per round, thresholds advance by `q` up to `UINT32_MAX`.
 
+#### External buffers and aliasing
+
+At bind time the Host groups overlapping external buffers by physical
+address. Overlap is transitive and includes the whole buffer behind a
+pitched view. The Host checks permissions against the original boundary
+in argument order, then searches only the matching group's access history.
+It still uses the actual occupied byte ranges to infer dependencies.
+Adjacent disjoint buffers can proceed independently. Independent GM
+accesses without an explicit boundary share a separate history.
+
 #### Landing slots and reusable storage
 
 The Host binds counter IDs, builds the Device calendar and packs one SRAM pool

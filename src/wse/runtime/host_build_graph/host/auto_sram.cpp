@@ -311,6 +311,27 @@ void AutoSram::bind(int32_t external_tensors) {
         const auto capacity = static_cast<uint32_t>(DEFAULT_NOTIFY_COUNTERS[core]);
         require(pools_.emplace(core, Pool{base, bytes, {core, capacity}}).second, "duplicate WSE SRAM pool for Core");
     }
+
+    // Partition by physical overlap, including transitive aliases. A view may
+    // use a different base than its writer. Group the full buffers so pitched
+    // holes and narrower subviews cannot separate accesses that can conflict.
+    std::vector<int32_t> slots;
+    for (int32_t i = 0; i < count; ++i) {
+        const auto &arg = boundary_.tensor(i).ref();
+        if (arg.is_device_memory() && arg.buffer.size) slots.push_back(i);
+    }
+    std::sort(slots.begin(), slots.end(), [&](int32_t a, int32_t b) {
+        return boundary_.tensor(a).ref().buffer.addr < boundary_.tensor(b).ref().buffer.addr;
+    });
+    boundary_keys_.resize(count);
+    uint64_t last = 0;
+    uint32_t key = 0;
+    for (auto slot : slots) {
+        const auto &buf = boundary_.tensor(slot).ref().buffer;
+        if (!key || buf.addr > last) ++key;
+        last = std::max(last, buf.addr + std::min<uint64_t>(buf.size - 1, UINT64_MAX - buf.addr));
+        boundary_keys_[slot] = key;
+    }
 }
 
 WseCounterRef AutoSram::CoreCounters::allocate() {
@@ -341,7 +362,7 @@ View AutoSram::create(uint32_t core, const TensorCreateInfo &info, DepMode mode)
 }
 
 // A boundary OUT can be forwarded only after the graph has written the exact run.
-bool AutoSram::external_input(uint64_t start, uint64_t bytes, bool write) const {
+AutoSram::Origin AutoSram::external_input(uint64_t start, uint64_t bytes, bool write) const {
     // An explicit boundary view constrains access even inside a writable GM mapping.
     bool touches_boundary = false;
     for (int i = 0; i < boundary_.tensor_count(); ++i) {
@@ -365,13 +386,13 @@ bool AutoSram::external_input(uint64_t start, uint64_t bytes, bool write) const 
             });
             if (!covered) continue;
         }
-        return direction != ArgDirection::OUT;
+        return {boundary_keys_[i], direction != ArgDirection::OUT};
     }
     // Independent GM views (rt_global_tensor) use the existing mapping and grant checks.
     if (!touches_boundary && std::none_of(windows_.begin(), windows_.end(), [&](const auto &window) {
             return start >= window.base && start - window.base < window.bytes;
         }))
-        return true;
+        return {0, true};
     throw std::invalid_argument(
         "WSE operand outside " + std::string(write ? "writable" : "readable") + " boundary at [" +
         std::to_string(start) + "," + std::to_string(start + bytes) + ")"
@@ -402,7 +423,7 @@ void AutoSram::access(uint64_t key, Access op, bool read, bool initialized, std:
             }
             if (!it->write) continue;
             require(it->task != op.task, "overlapping WSE outputs in one Task");
-            if (key)
+            if (key >= logical_base)
                 require(
                     it->version == op.version || (!read && op.version > it->version), "ambiguous WSE storage version"
                 );
@@ -413,7 +434,8 @@ void AutoSram::access(uint64_t key, Access op, bool read, bool initialized, std:
     }
     if (!initialized && read && !uncovered.empty())
         throw std::invalid_argument(
-            "unwritten WSE storage " + (key ? std::to_string((key - logical_base) / PACKED_OUTPUT_ALIGN) : "external") +
+            "unwritten WSE storage " +
+            (key >= logical_base ? std::to_string((key - logical_base) / PACKED_OUTPUT_ALIGN) : "external") +
             " in task " + std::to_string(op.task) + " at [" + std::to_string(uncovered.front().first) + "," +
             std::to_string(uncovered.front().second) + ")"
         );
@@ -519,11 +541,11 @@ void AutoSram::track_block(
                 ranges(v, [&](uint64_t pos, uint64_t size) {
                     const auto start = region.address + pos;
                     const bool write = dir != TensorArgType::INPUT;
-                    const bool initialized = external_input(start, size, write);
+                    const auto [key, initialized] = external_input(start, size, write);
                     const Access op{start, start + size, task, v.version, write, true, block_id};
                     if (!initialized) {
                         require(dir != TensorArgType::NO_DEP, "untracked access to WSE OUT");
-                        access(0, op, dir != TensorArgType::OUTPUT_EXISTING, false, deps);
+                        access(key, op, dir != TensorArgType::OUTPUT_EXISTING, false, deps);
                     }
                 });
                 continue;
@@ -532,7 +554,7 @@ void AutoSram::track_block(
         const uint64_t start = managed ? offset(v) : region.address;
         auto emit = [&](uint64_t pos, uint64_t size) {
             const bool write = dir != TensorArgType::INPUT;
-            const bool initialized = !managed && external_input(start + pos, size, write);
+            const auto origin = managed ? Origin{v.buffer.addr, false} : external_input(start + pos, size, write);
             Access op{start + pos, start + pos + size, task, v.version, write, false, block_id};
             if (managed && root->second.mode == DepMode::DATA_DRIVEN) {
                 // Synchronized readers require the union before any member starts. Writers still own distinct outputs.
@@ -540,7 +562,7 @@ void AutoSram::track_block(
                 track_delivery(root->second, op, i, records);
                 return;
             }
-            access(managed ? v.buffer.addr : 0, op, dir != TensorArgType::OUTPUT_EXISTING, initialized, deps);
+            access(origin.key, op, dir != TensorArgType::OUTPUT_EXISTING, origin.initialized, deps);
         };
         ranges(v, emit);
     }

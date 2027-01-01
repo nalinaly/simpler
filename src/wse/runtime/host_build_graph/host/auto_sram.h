@@ -103,12 +103,19 @@ private:
     int32_t pool_count_;
     std::map<uint32_t, Pool> pools_;
     std::map<uint64_t, Root> roots_;
+    // Boundary slots whose byte ranges may alias share the same access log.
+    // Independent GM accesses use key zero. Graph roots use logical addresses.
+    std::vector<uint32_t> boundary_keys_;
     std::map<uint64_t, std::vector<Access>> history_;
     std::vector<OrderCheck> order_checks_;
     static void bind_rounds(Root &root, std::vector<uint64_t> &labels, uint64_t base, std::vector<uint32_t> &previous);
     void bind_counters(WseLaunchRecords &records);
     SramView resolve_pool(const simpler::hbg::Tensor &tensor) const;
-    bool external_input(uint64_t start, uint64_t bytes, bool write) const;
+    struct Origin {
+        uint64_t key;
+        bool initialized;
+    };
+    Origin external_input(uint64_t start, uint64_t bytes, bool write) const;
     void track_delivery(Root &root, const Access &op, uint32_t slot, WseLaunchRecords &records);
     void access(uint64_t key, Access op, bool read, bool initialized, std::vector<TaskId> &deps);
 
