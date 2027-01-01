@@ -9,25 +9,16 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-#include "sram_args.h"
-#include "wse/dma.h"
-#include <cstring>
+#include "wse/tensor_store.h"
 
 namespace ddf {
 // Register this single-PE entry with [IN, OUT] for dense SRAM transfers.
-// Local contributions use AUTO. A remote write keeps the original output
-// descriptor so the runtime can resolve the receiver's notification slot.
 inline void copy(int64_t *args) {
     const auto &input = *reinterpret_cast<const Tensor *>(args[0]);
     const auto &output = *reinterpret_cast<const Tensor *>(args[1]);
-    const auto core = static_cast<uint32_t>(get_core_id());
-    uint64_t src{}, dst{}, bytes{}, size{};
-    wse::SramView source, target;
-    if (!input.is_contiguous || !output.is_contiguous || !wse::tensor_span(input, src, bytes) ||
-        !wse::tensor_span(output, dst, size) || !bytes || bytes != size ||
-        !wse::make_sram_view(args, input, source, core) || !wse::make_sram_view(args, output, target))
-        throw std::invalid_argument("expected equal contiguous SRAM views and a local source");
-    if (target.owner == core) std::memmove(reinterpret_cast<void *>(dst), reinterpret_cast<const void *>(src), bytes);
-    else wse::dma_with_notify_sync(args, output, src, bytes);
+    uint64_t src{}, bytes{};
+    if (!input.is_contiguous || !wse::tensor_span(input, src, bytes) || bytes != output.nbytes())
+        throw std::invalid_argument("expected equal contiguous SRAM views");
+    wse::tstore_copy(args, output, src, bytes);
 }
 }  // namespace ddf

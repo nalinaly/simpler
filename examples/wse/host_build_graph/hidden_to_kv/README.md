@@ -25,5 +25,4 @@ In the split cases each send consumes two local producer results through
 ordinary Tensor dependencies. All 40 consumer Blocks share one Task.
 Each Block waits on its own 2048-byte threshold. Neither half alone releases
 it. [InCore](kernels/incore.cpp) and the [copy template](kernels/push.cpp)
-consume the DMA ticket before returning. These counts describe this
-example's grouping, not a performance ranking.
+publish the exact byte count after the last TSTORE.

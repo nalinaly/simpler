@@ -43,6 +43,12 @@ struct WseLaunchSpec {
     // This Kernel treats Tensor descriptors as immutable across invocations.
     // Tensor payloads and each invocation's scalars retain normal semantics.
     bool reuse_tensor_args{false};
+    // Schedule this relay before subsequent local readers of its managed inputs.
+    // The constraint affects the Host calendar only.
+    bool forward_inputs{false};
+    // On both launches, accesses to external SRAM local to the executing
+    // Block are complete at Block exit. Same-Core hazards use Calendar order.
+    bool local_sram_order{false};
 };
 
 // A managed SRAM root can become readable before its writer retires.

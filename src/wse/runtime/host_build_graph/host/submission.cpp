@@ -289,7 +289,7 @@ TaskOutputTensors submit_impl(OrchContext *ctx, int32_t kernel, const CoreTaskAr
             if (managed && collect_accesses)
                 state.sram.track_block(
                     *input, orch.task_allocator.active_count(), !per_block && count > 1 ? WseTensorWait::ALL_BLOCKS : b,
-                    sync_start, deps, state.launches
+                    sync_start, launch, deps, state.launches
                 );
             block.scalars.resize(input->scalar_count());
             input->pack_scalars(block.scalars.data());

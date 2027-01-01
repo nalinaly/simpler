@@ -22,7 +22,7 @@ from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
 from examples.wse.host_build_graph.sa_collectives.run import run
 from simpler_setup.tools.wse.barrier_records import read_records
-from tests.st.wse.host_build_graph.scene_helpers import build_callable
+from tests.st.wse.host_build_graph.scene_helpers import build_callable, byte_args, capture_config
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 
@@ -39,16 +39,43 @@ def test_sa_collectives(tmp_path, st_platform, st_device_ids, default_dtype, mon
     finally:
         torch.set_default_dtype(previous)
 
-    capture = json.loads((tmp_path / "two_producers" / "chip_swimlane_records.json").read_text())
-    (dma,) = [record for record in capture["dma_records"] if record["phase"] == "submit"]
-    assert (dma["src_core"], dma["dst_core"], dma["notify_bytes"]) == (0, 2, 4096)
-    assert dma["sa_key_offset"] == 16 and "dst_counter_offset" not in dma
-
     for case in ("two_producers", "all_gather", "reduce_sum", "all_to_all"):
+        capture = json.loads((tmp_path / case / "chip_swimlane_records.json").read_text())
+        assert not capture.get("dma_records")
         records, _, issues = read_records(tmp_path / case)
         assert not issues
         assert {row["core_id"] for row in records if row["kind"] == "kernel"} == {0, 1, 2, 3}
         assert not any(row["kind"] in {"group", "startup"} for row in records)
+
+
+def test_dma_and_tstore_share_sa(tmp_path, st_platform, st_device_ids):
+    """Keep the mixed issuer protocol independent of the TSTORE examples."""
+    signature = [D.IN, D.IN, D.OUT]
+    program = build_callable(
+        st_platform,
+        Path(__file__).parent / "kernels",
+        "mixed_orch.cpp",
+        signature,
+        [("mixed.cpp", [*signature, D.SCALAR])],
+    )
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
+        worker.init()
+        memory = worker.device_memory()
+        sources = memory.alloc_local([0, 1], shape=(4096,), dtype=DataType.UINT8)
+        (dst,) = memory.alloc_local([2], shape=(8192,), dtype=DataType.UINT8)
+        expected = torch.full((8192,), 17, dtype=torch.uint8)
+        expected[4096:] = 23
+        for src, data in zip(sources, expected.chunk(2), strict=True):
+            worker.copy_to(src, data)
+        worker.run(worker.register(program), byte_args([*sources, dst], inputs=2), capture_config(tmp_path))
+        actual = torch.empty_like(expected)
+        worker.copy_from(actual, dst)
+        assert torch.equal(actual, expected)
+        memory.free_local([*sources, dst])
+    capture = json.loads((tmp_path / "chip_swimlane_records.json").read_text())
+    (dma,) = [record for record in capture["dma_records"] if record["phase"] == "submit"]
+    assert (dma["src_core"], dma["dst_core"], dma["notify_bytes"]) == (0, 2, 4096)
+    assert dma["sa_key_offset"] == 16 and "dst_counter_offset" not in dma
 
 
 @pytest.fixture

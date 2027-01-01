@@ -9,7 +9,6 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include <pto/pto-inst.hpp>
-#include <wse/dma.h>
 #include <wse/tstore_with_notify.h>
 #include "inbox.h"
 #include "tensor.h"
@@ -54,18 +53,7 @@ void two_producers(const int64_t *args, unsigned rank, float *input, float *outp
         pto::TLOAD(lhs, slot(input, rank));
         pto::TLOAD(rhs, slot(input, rank + 2));
         pto::TADD(sum, lhs, rhs);
-        if (rank == 0) {
-            // Stage in local SRAM and let the DMA contribute the first tile.
-            auto *local = inbox(args, rank).data;
-            auto staging = slot(local, 0);
-            pto::TSTORE(staging, sum);
-            const auto src = reinterpret_cast<uintptr_t>(local);
-            const auto target = reinterpret_cast<uintptr_t>(dst.data);
-            wse::dma_copy_sync(args, {target, src, 1, TileBytes, 0, 0, dst.key});
-        } else {
-            // Core 1 publishes the second tile after its synchronous store.
-            send(args, dst, rank, sum);
-        }
+        send(args, dst, rank, sum);
     } else if (rank == 2) {
         const auto sa = wse::bind_sa(args);
         sa.subscribe(dst.key, 2 * TileBytes, Event);

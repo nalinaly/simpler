@@ -54,15 +54,13 @@ void qr(const ChipTaskArgs &args) {
             parts.push_back({owner(i), packet.slice(0, field, field == 0 ? 128 : 132)});
         }
     }
-    const auto root = ddf::all_gather(Copy, parts, {owner(0)}).front();
     std::vector<uint32_t> targets;
-    for (uint32_t i = 1; i < 64; ++i)
+    for (uint32_t i = 0; i < 64; ++i)
         targets.push_back(owner(i));
-    const auto replicas = ddf::all_gather(Copy, {{owner(0), root}}, targets);
+    const auto replicas = ddf::all_gather(Copy, parts, targets);
     std::vector<ddf::Block> readers;
-    ddf::submit(Copy, {{owner(0), root, args.tensor(80).ref()}});
-    for (uint32_t i = 1; i < 64; ++i)
-        readers.push_back({owner(i), replicas[i - 1], args.tensor(80 + i).ref()});
+    for (uint32_t i = 0; i < 64; ++i)
+        readers.push_back({owner(i), replicas[i], args.tensor(80 + i).ref()});
     ddf::submit(Copy, readers);
 }
 
@@ -82,15 +80,8 @@ void query(const ChipTaskArgs &args) {
         for (uint32_t lane = 0; lane < 5; ++lane)
             targets.push_back(30 * (token / 2) + 6 * lane + 3 * (token % 2) + half);
         const auto replicas = ddf::all_gather(Copy, parts, targets);
-        // Completion edges apply to all Blocks of a Task. Keep a mixed
-        // receiver out of the Task whose remote inputs can arrive independently.
-        std::vector<ddf::Block> mixed;
-        for (uint32_t lane = 0; lane < targets.size(); ++lane) {
-            const auto c = targets[lane];
-            const bool local = ddf::has_local_part(c, parts);
-            (local ? mixed : readers).push_back({c, replicas[lane], args.tensor(64 + group * 5 + lane).ref()});
-        }
-        if (!mixed.empty()) ddf::submit(Copy, mixed);
+        for (uint32_t lane = 0; lane < targets.size(); ++lane)
+            readers.push_back({targets[lane], replicas[lane], args.tensor(64 + group * 5 + lane).ref()});
     }
     ddf::submit(Copy, readers);
 }

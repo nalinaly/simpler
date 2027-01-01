@@ -1,5 +1,9 @@
 # WSE collectives on one Device
 
+For graph-level Broadcast, Scatter, Gather, AllGather, Reduce, ReduceScatter
+and AllReduce, see [DDF graph collectives](ddf.md#seven-graph-collectives).
+The functions below run inside an existing Kernel with explicit rank tables.
+
 Plan capacities at compile time. During Host orchestration, write each Core's group
 and buffer records to its local SRAM before submitting the task. The kernel reads
 these records by const reference. Each rank binds one application
@@ -23,7 +27,7 @@ static_assert(req.alignment == 8);
 
 Each function returns `CollectiveRequirements`. Reserve `scratch_bytes` bytes
 and `wse::collective_counter_bytes(counter_count)` bytes at `notify_offset`.
-For a capacity of N, the first N uint32 words hold DMA arrival counts.
+For a capacity of N, the first N uint32 words hold arrival byte counts.
 The next N words hold the corresponding receiver-owned cumulative targets.
 Use the reserved capacity even when a rank needs fewer than N counters. The common byte alignment
 `alignment` is sufficient for the start of every region. Individual counters
@@ -58,7 +62,7 @@ send as soon as its source is ready, even if its peer has yet to subscribe.
 | ----- | -------------- |
 | Layout | Choose logical ranks, query per-rank requirements and budget space for metadata, data, scratch and counters. |
 | Before launch | Bind physical Cores, write the group and buffer records into each local workspace and initialize the counters. |
-| Execution | Read the local table and use the reserved ranges directly. DMA makes the payload visible before adding its byte count to the receiver's counter. |
+| Execution | Read the local table and use the reserved ranges directly. TSTORE makes the payload visible before adding its byte count to the receiver's counter. |
 
 Zero both arrays at deployment before any producer can send. Each receive
 advances its own target by the expected remote bytes for that step. For example,
@@ -86,13 +90,12 @@ These operators retain the original input synchronization separately.
 Bind local SRAM windows as tensor operands. Rank order comes from the group
 in SRAM. Keep all sources live through completion and initialize counters and
 targets before any Core can send. Each Core resolves each rank's `core_id` to
-its local SRAM mapping and adds the corresponding rank's byte offset. DMA
+its local SRAM mapping and adds the corresponding rank's byte offset. TSTORE
 writes the payload to peer Core SRAM and updates the receiving Core's counter.
 
 ## Primitive operands
 
-The kernel calls a named primitive. Each primitive issues DMA operations
-directly. For operations other than AllToAllV, supply a C array or `std::array` of P `CollectiveBuffer` records in
+The kernel calls a named primitive. Each primitive uses local TLOAD and synchronous TSTORE. For operations other than AllToAllV, supply a C array or `std::array` of P `CollectiveBuffer` records in
 group rank order. The group maps each rank to a physical core. The resource
 table contains only addresses and capacities. The function selects the operation.
 
@@ -103,11 +106,11 @@ table contains only addresses and capacities. The function selects the operation
 | `allgatherv` | args, group, buffers, blocks of type `DmaLayout<P>` |
 | `alltoallv` | args, group, sends (`const AllToAllVSend *`), count, receive (`AllToAllVReceive`) |
 
-## Local TileOps and peer DMA
+## Local TileOps and peer TSTORE
 
 The kernel uses PTO TileOps for local SRAM work. For example, Broadcast
 copies the root input to its own output with `TLOAD` and `TSTORE`. The root
-and intermediate ranks then send from their outputs with `dma_copy_sync`.
+and intermediate ranks then send from their outputs with `tstore_bytes`.
 A non-root rank waits for its parent's bytes before forwarding.
 
 Reduce, ReduceScatter and AllReduce wait for incoming bytes, load the local
@@ -219,11 +222,14 @@ data or count toward the first wait.
 
 ### Combining DMA and SA on one counter
 
-In the two-producer example, Core 2 initializes one key in the Device's
-kernel sync region. Core 0 pushes 4,096 bytes from its local SRAM using
-that key. Core 1 writes a separate tile with `wse::tstore_publish`,
-which publishes 4,096 bytes on completion. Only Core 2 subscribes. Its
-8,192-byte wait covers both contributions in either order.
+The teaching example uses `wse::tstore_publish` for both producers.
+The [mixed issuer test](../../../tests/st/wse/host_build_graph/sa/kernels/mixed.cpp)
+also exercises the low-level DMA interface. Core 2 initializes a shared
+key in the kernel sync region. Core 0 pushes 4,096 bytes from local SRAM
+using DMA. Core 1 stores another 4,096 bytes into a separate slot via
+TSTORE. Core 2 waits for the sum in either arrival order. The test starts
+the counter at `UINT32_MAX - 8192` to detect duplicate credits. The
+example below starts at zero.
 
 ```cpp
 // Core 0 uses <wse/dma.h>. The DMA credits each completed copy.
@@ -389,7 +395,7 @@ on that order.
 ReduceScatter halves the current slice on element boundaries. Each partner
 submits the discarded half directly to its peer's scratch with the peer's
 counter address. It waits for its own counter, folds the received bytes into
-the retained half and consumes its outgoing ticket. AllGather reverses the
+the retained half and continues. AllGather reverses the
 pairs and writes the missing slices directly into each peer's output.
 
 For P ranks, use one XOR bit per level of the largest power of two M at most P.
@@ -442,7 +448,7 @@ the retained interval at each level and a further P blocks if paired.
 
 ## Direct exchanges
 
-All three direct exchanges use one unicast DMA per nonempty remote block.
+All three direct exchanges use unicast TSTORE for each nonempty remote block.
 AllToAll sends one B-byte block per destination and receives in source order.
 AllGatherV uses a `DmaLayout<P>` with one block
 `blocks[source]` for every destination. Each block gives source and
@@ -482,28 +488,23 @@ completion or an indefinite wait.
 
 ## Completion and reuse
 
-All primitives share the issuer's two slots with ordinary DMA.
-Consume every earlier ticket on that thread with `dma_wait_source` before entry.
-Even a completed transfer holds a slot until its ticket is consumed. WSESim
-rejects a busy caller before it makes a local copy or submits DMA.
-This is a local check. It does not synchronize peers or roll back their writes.
-
-Each primitive blocks until this rank's output is available and its own tickets have
-been consumed. No operation calls a group barrier. A receiver may subscribe
-after the write arrives. WSESim bounds each collective notification wait
-to 15 seconds even without a registered synchronization Group. The [DMA API](sram.md#write-with-notify-and-receiver-subscriptions)
-distinguishes local source reuse from incoming data visibility.
+The caller must consume outstanding explicit DMA tickets before entering
+a collective. The collective uses synchronous stores and allocates no DMA
+descriptors. A peer observes the counter increment after the last valid tile
+is visible. The receiver can subscribe after the write arrives. WSESim
+bounds each collective notification wait to 15 seconds, including calls
+without a registered synchronization Group.
 
 Replay keeps the same SRAM and advances the targets without a Host upload.
 The caller must order successive uses so later writes cannot count toward
-an earlier round or overwrite data still in use. Retire all producers, DMA
+an earlier round or overwrite data still in use. Retire all producers, counter
 updates and consumers before resetting or releasing the state. Redeploy
 before a cumulative target would exceed `UINT32_MAX`. An out-of-range
 subscription fails and does not reset the channel. Discard the deployment
 after a failed or cancelled run that may have partially advanced it.
 
 WSESim validates the group, windows,
-capacities, counter counts and write ranges visible to the caller before issuing DMA. See the [test layouts](../../../tests/st/wse/host_build_graph/collective/layout.h)
+capacities, counter counts and write ranges visible to the caller before issuing stores. See the [test layouts](../../../tests/st/wse/host_build_graph/collective/layout.h)
 for independent invocations and asymmetric offsets.
 
 ## Building and deploying WSE components

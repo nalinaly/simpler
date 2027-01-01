@@ -16,6 +16,7 @@
 #include "host_build_graph/host/orchestrator.h"
 #include "launch.h"
 #include "auto_sram.h"
+#include "calendar_plan.h"
 
 struct WseBlockArguments {
     WseBlockPlan plan{};
@@ -43,6 +44,7 @@ struct WseLaunchRecords {
     std::vector<WseTensorWait> tensor_waits;
     // Host-only order for rows sharing a local slot. Never a Device wait.
     std::vector<std::pair<uint32_t, uint32_t>> local_order;
+    std::vector<wse::BlockOrder> block_order;
     std::vector<WseGroupDefinition> groups;
     std::unordered_map<uint32_t, uint32_t> current_groups;
     std::unordered_map<uint32_t, WseKernelLaunch> ordinary;

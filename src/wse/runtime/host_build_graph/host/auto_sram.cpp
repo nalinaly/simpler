@@ -401,7 +401,9 @@ AutoSram::Origin AutoSram::external_input(uint64_t start, uint64_t bytes, bool w
 
 // Only the suffix since the last covering write is relevant to a read. A
 // partial write consumes just its intersection with the outstanding runs.
-void AutoSram::access(uint64_t key, Access op, bool read, bool initialized, std::vector<TaskId> &deps) {
+void AutoSram::access(
+    uint64_t key, Access op, bool read, bool initialized, std::vector<TaskId> &deps, WseLaunchRecords &records
+) {
     auto &history = history_[key];
     std::vector<std::pair<uint64_t, uint64_t>> uncovered{{op.begin, op.end}};
     for (auto it = history.rbegin(); it != history.rend() && !uncovered.empty(); ++it) {
@@ -419,6 +421,10 @@ void AutoSram::access(uint64_t key, Access op, bool read, bool initialized, std:
             if (it->task != op.task && (op.write || it->write)) {
                 if (op.manual || it->manual || (op.write && !read && it->write))
                     order_checks_.push_back({it->task, op.task, std::max(begin, it->begin), std::min(end, it->end)});
+                else if (op.local_core != UINT32_MAX && op.local_core == it->local_core)
+                    records.block_order.push_back(
+                        {uint32_t(it->task), uint32_t(it->block), uint32_t(op.task), uint32_t(op.block)}
+                    );
                 else deps.push_back(TaskId::make_global(it->task));
             }
             if (!it->write) continue;
@@ -498,8 +504,8 @@ void AutoSram::track_delivery(Root &root, const Access &op, uint32_t slot, WseLa
 }
 
 void AutoSram::track_block(
-    const CoreTaskArgs &args, int32_t task, uint32_t block_id, bool sync_start, std::vector<TaskId> &deps,
-    WseLaunchRecords &records
+    const CoreTaskArgs &args, int32_t task, uint32_t block_id, bool sync_start, const WseLaunchSpec &launch,
+    std::vector<TaskId> &deps, WseLaunchRecords &records
 ) {
     for (int32_t i = 0; i < args.tensor_count(); ++i) {
         const auto &v = args.tensor(i).ref();
@@ -523,6 +529,14 @@ void AutoSram::track_block(
             }
             auto &users = storage.users;
             const auto id = static_cast<uint32_t>(task);
+            if (dir == TensorArgType::INPUT) {
+                if (storage.forwarder != UINT32_MAX && storage.forwarder != id)
+                    records.block_order.push_back(
+                        {storage.forwarder, WseTensorWait::ALL_BLOCKS, id,
+                         sync_start ? WseTensorWait::ALL_BLOCKS : block_id}
+                    );
+                if (launch.forward_inputs) storage.forwarder = id;
+            } else storage.forwarder = UINT32_MAX;
             if (users.empty() || users.back().task != id || users.back().block != block_id)
                 users.push_back({id, block_id, false});
             users.back().write |= dir != TensorArgType::INPUT;
@@ -545,7 +559,7 @@ void AutoSram::track_block(
                     const Access op{start, start + size, task, v.version, write, true, block_id};
                     if (!initialized) {
                         require(dir != TensorArgType::NO_DEP, "untracked access to WSE OUT");
-                        access(key, op, dir != TensorArgType::OUTPUT_EXISTING, false, deps);
+                        access(key, op, dir != TensorArgType::OUTPUT_EXISTING, false, deps, records);
                     }
                 });
                 continue;
@@ -562,7 +576,13 @@ void AutoSram::track_block(
                 track_delivery(root->second, op, i, records);
                 return;
             }
-            access(origin.key, op, dir != TensorArgType::OUTPUT_EXISTING, origin.initialized, deps);
+            if (!managed && origin.key && launch.local_sram_order && !sync_start &&
+                block_id != WseTensorWait::ALL_BLOCKS && launch.group_ids.empty()) {
+                const auto core = launch.placement[block_id].core_id;
+                for (const auto &w : windows_)
+                    if (w.owner == core && op.begin >= w.base && op.end - w.base <= w.bytes) op.local_core = core;
+            }
+            access(origin.key, op, dir != TensorArgType::OUTPUT_EXISTING, origin.initialized, deps, records);
         };
         ranges(v, emit);
     }

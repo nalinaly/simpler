@@ -46,7 +46,7 @@ ddf::View split(const ChipTaskArgs &root, unsigned first, unsigned target, bool 
         parts.push_back({core, hidden});
     }
     // The layout supplies ordered shards and a single recipient.
-    if (by_layout) return ddf::all_gather(Send, parts, {target}).front();
+    if (by_layout) return ddf::gather(Send, parts, target);
 
     // The explicit version owns the offsets in the destination.
     auto frame = local(target, 2 * Bytes, DepMode::DATA_DRIVEN);

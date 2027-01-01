@@ -24,7 +24,8 @@ enum class Operation : uint8_t {
     Exchange,
     Reduce,
     ReduceScatter,
-    AllReduce
+    AllReduce,
+    Broadcast
 };
 // This policy is independent of how the graph described the value.
 // A streamed entry covers a producer and its adjacent reduction, and
@@ -43,7 +44,7 @@ struct Stage {
     }
     bool allows_transfer() const { return communication() || lowering != Lowering::Split; }
     bool valid() const {
-        if (lowering == Lowering::Split) return op == Operation::None || (phase && op <= Operation::AllReduce);
+        if (lowering == Lowering::Split) return op == Operation::None || (phase && op <= Operation::Broadcast);
         if (!generated || !phase) return false;
         if (lowering == Lowering::Fused) return op == Operation::Compute || op == Operation::Reduce;
         return lowering == Lowering::Stream && phase < UINT16_MAX &&

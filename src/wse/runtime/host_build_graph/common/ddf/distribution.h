@@ -32,6 +32,7 @@ inline Operation conversion(Form from, Form to) {
     if (from == Form::Indexed || to == Form::Indexed) return Operation::Exchange;
     if (from == Form::Shard && to == Form::Replica) return Operation::AllGather;
     if (from == Form::Shard && to == Form::Local) return Operation::Gather;
+    if (from == Form::Local && to == Form::Replica) return Operation::Broadcast;
     if (from == Form::Local && to == Form::Shard) return Operation::Scatter;
     if (from == Form::Shard && to == Form::Shard) return Operation::Exchange;
     return Operation::Copy;

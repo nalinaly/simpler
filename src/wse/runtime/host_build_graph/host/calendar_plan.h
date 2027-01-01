@@ -31,6 +31,10 @@ struct CalendarTask {
     bool uses_group{false};
 };
 
+struct BlockOrder {
+    uint32_t producer, from, consumer, to;
+};
+
 // Each list contains the distinct local Tasks in one Group use, in submission order.
 using CalendarGroupUses = std::vector<std::vector<uint32_t>>;
 
@@ -195,7 +199,8 @@ inline bool order_group_tasks(
 inline bool build_core_calendar(
     const std::vector<CalendarTask> &tasks, uint32_t core_count, CoreCalendar &out,
     const std::vector<WseTensorNotify> &notifications = {}, const std::vector<WseTensorWait> &tensor_waits = {},
-    const CalendarGroupUses &uses = {}, const std::vector<std::pair<uint32_t, uint32_t>> &local_order = {}
+    const CalendarGroupUses &uses = {}, const std::vector<std::pair<uint32_t, uint32_t>> &local_order = {},
+    const std::vector<BlockOrder> &block_order = {}
 ) {
     using namespace calendar_detail;
     if (!core_count || core_count > MAX_CORE_COUNT || tasks.size() > INT32_MAX) return false;
@@ -223,33 +228,45 @@ inline bool build_core_calendar(
         for (uint32_t core : task.block_cores)
             occupancy[core] = 0;
     }
+    auto order_blocks = [&](uint32_t producer, uint32_t from, uint32_t consumer, uint32_t to) {
+        if (producer >= consumer || consumer >= tasks.size() || from >= states[producer].pending_blocks) return false;
+        auto &source = states[producer];
+        auto &reader = states[consumer];
+        const bool shared = to == WseTensorWait::ALL_BLOCKS;
+        if (!shared && (to >= reader.pending_blocks || tasks[consumer].sync_start)) return false;
+        // A Group member can hold its Core at a barrier, blocking a later writer needed by a peer.
+        // Order the writers before the entire launch here. Runtime waits remain Block-specific.
+        if (shared || tasks[consumer].uses_group) {
+            if (!reader.pending_blocks || reader.pending_waits == UINT32_MAX) return false;
+            source.successors.push_back(consumer);
+            ++reader.pending_waits;
+        } else {
+            if (source.bindings.empty()) source.bindings.resize(source.pending_blocks);
+            if (reader.bindings.empty()) reader.bindings.resize(reader.pending_blocks);
+            auto &pending = reader.bindings[to].pending;
+            if (pending == UINT32_MAX) return false;
+            ++pending;
+            source.bindings[from].readers.emplace_back(consumer, to);
+        }
+        return true;
+    };
     // Queue the writer before any reader, including on a shared PE. An
     // arrival does not prove completion for Group or storage reuse.
     for (const auto &wait : tensor_waits) {
         if (!wait.within(notifications.size()) || wait.consumer >= states.size()) return false;
         for (uint32_t j = 0; j < wait.count; ++j) {
             const auto &writer = notifications[wait.notify_index + j];
-            if (writer.producer >= wait.consumer || writer.block >= tasks[writer.producer].block_cores.size())
-                return false;
-            auto &source = states[writer.producer];
-            auto &reader = states[wait.consumer];
-            const bool shared = wait.block == WseTensorWait::ALL_BLOCKS;
-            if (!shared && (wait.block >= reader.pending_blocks || tasks[wait.consumer].sync_start)) return false;
-            // A Group member can hold its Core at a barrier, blocking a later writer needed by a peer.
-            // Order the writers before the entire launch here. Runtime waits remain Block-specific.
-            if (shared || tasks[wait.consumer].uses_group) {
-                if (!reader.pending_blocks || reader.pending_waits == UINT32_MAX) return false;
-                source.successors.push_back(wait.consumer);
-                ++reader.pending_waits;
-            } else {
-                if (source.bindings.empty()) source.bindings.resize(source.pending_blocks);
-                if (reader.bindings.empty()) reader.bindings.resize(reader.pending_blocks);
-                auto &pending = reader.bindings[wait.block].pending;
-                if (pending == UINT32_MAX) return false;
-                ++pending;
-                source.bindings[writer.block].readers.emplace_back(wait.consumer, wait.block);
-            }
+            if (!order_blocks(writer.producer, writer.block, wait.consumer, wait.block)) return false;
         }
+    }
+    // Every outgoing copy precedes local consumption of the same frame.
+    // Independent Blocks in the consumer Task keep their own readiness.
+    for (auto [producer, from, consumer, to] : block_order) {
+        if (producer >= tasks.size() || !states[producer].pending_blocks) return false;
+        if (from == WseTensorWait::ALL_BLOCKS) {
+            for (uint32_t b = 0; b < states[producer].pending_blocks; ++b)
+                if (!order_blocks(producer, b, consumer, to)) return false;
+        } else if (!order_blocks(producer, from, consumer, to)) return false;
     }
     for (size_t id = tasks.size(); id-- > 0;) {
         uint32_t tail = 0;

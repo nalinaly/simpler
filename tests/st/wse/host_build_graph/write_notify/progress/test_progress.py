@@ -65,8 +65,13 @@ def _check_handoff(path):
     (returned,) = [e for e in events if e["kind"] == THREAD_END and e["task"] == 0]
     assert len(entered) == 2
     assert min(entered) < returned["seq"] < sender["seq"]
-    managed, collective = _submissions(path)
-    assert managed["monotonic_ns"] <= returned["monotonic_ns"] <= collective["monotonic_ns"]
+    # Only the gated copy uses DMA. The collective publishes its TSTORE
+    # directly to the local word checked alongside the copied payload.
+    dma = json.loads((path / "chip_swimlane_records.json").read_text())["dma_records"]
+    (managed,) = [e for e in dma if e["phase"] == "submit"]
+    assert (managed["src_core"], managed["dst_core"], managed["row_bytes"]) == (6, 2, 64)
+    assert "notify_bytes" not in managed
+    assert managed["monotonic_ns"] <= returned["monotonic_ns"] <= sender["monotonic_ns"]
     layout = json.loads((path / "wse_sram.json").read_text())
     (scratch,) = layout["intermediates"]
     (pool,) = layout["hbg_layout"]

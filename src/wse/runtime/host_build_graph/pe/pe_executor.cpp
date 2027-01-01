@@ -563,14 +563,14 @@ struct WseRun {
             args[index++] = reinterpret_cast<const uint64_t *>(core_base + work.parameters_offset)[i];
         context.run_failed = &failed;
         context.output_mask = work.output_mask;
+        context.notify_context = this;
+        context.store_complete = [](void *state, uint32_t receiver, uint64_t counter, uint32_t bytes) {
+            // DMA accounts for its own chunks. A synchronous store contributes once, on success.
+            wse::detail::add_counter_bytes(reinterpret_cast<uint32_t *>(counter), bytes);
+            wse_notify_visible(static_cast<WseRun *>(state), receiver, counter);
+        };
         if (work.has_notify) {
             context.issued_bytes = core_dispatch(core).issued_bytes.data();
-            context.notify_context = this;
-            context.store_complete = [](void *state, uint32_t receiver, uint64_t counter, uint32_t bytes) {
-                // DMA accounts for its own chunks. A synchronous store contributes once, on success.
-                wse::detail::add_counter_bytes(reinterpret_cast<uint32_t *>(counter), bytes);
-                wse_notify_visible(static_cast<WseRun *>(state), receiver, counter);
-            };
             context.output_counters =
                 reinterpret_cast<const uint64_t *>(core_base + work.parameters_offset) + work.scalar_count;
         }

@@ -256,6 +256,12 @@ int main() {
     if (calendar.rows[0].task != 0 || calendar.rows[1].task != 1) return 1;
     if (wse::build_core_calendar(local, 2, calendar, {}, {}, {}, {{0, 2}})) return 1;
 
+    // Only the local reader follows the relay. Its sibling has no input on Core 0.
+    const std::vector<wse::CalendarTask> relay{{{0, 0}, {}}, {{0, 1}, {}}};
+    if (!wse::build_core_calendar(relay, 2, calendar, {}, {}, {}, {}, {{0, WseTensorWait::ALL_BLOCKS, 1, 0}})) return 1;
+    if (calendar.rows[2].task != 1 || calendar.rows[2].tick != 2 || calendar.rows[3].tick != 0) return 1;
+    if (wse::build_core_calendar(relay, 2, calendar, {}, {}, {}, {}, {{1, 0, 0, 0}})) return 1;
+
     // A control has no row, but its successor must inherit the producer's finish tick.
     const std::vector<wse::CalendarTask> chain{{{0}, {}}, {{}, {0}}, {{1}, {1}}};
     const std::vector<std::vector<WseBlockPlan>> blocks{{{0, 1, {0}}}, {}, {{1, 1, {0}}}};

@@ -431,21 +431,67 @@ struct GraphHostStateBinding {
     OrchestratorState &orchestrator;
 };
 
+// Ready implies all completion prerequisites of the sending Block, never
+// its completion. A Task-wide resource can use only facts common to every
+// Block. Keep this proof separate from the Device's completion waits.
+using TaskParents = std::vector<std::vector<uint32_t>>;
+TaskParents group_predecessors(const std::vector<wse::CalendarTask> &tasks, const WseLaunchRecords &records) {
+    TaskParents result;
+    result.reserve(tasks.size());
+    auto it = records.tensor_waits.begin();
+    auto local = records.block_order.begin();
+    for (const auto &task : tasks) {
+        const auto id = result.size();
+        auto &parents = result.emplace_back(task.waits);
+        if ((it == records.tensor_waits.end() || it->consumer != id) &&
+            (local == records.block_order.end() || local->consumer != id))
+            continue;
+        std::vector<std::set<uint32_t>> blocks(task.block_cores.size());
+        // A same-Core RAW/WAR edge retires one specific Block. Inherit
+        // its Task's prerequisites without claiming that its peers retired.
+        while (local != records.block_order.end() && local->consumer == id) {
+            if (local->from != WseTensorWait::ALL_BLOCKS && local->to != WseTensorWait::ALL_BLOCKS &&
+                tasks.at(local->producer).block_cores.at(local->from) == task.block_cores.at(local->to)) {
+                const auto &prior = result.at(local->producer);
+                blocks.at(local->to).insert(prior.begin(), prior.end());
+            }
+            ++local;
+        }
+        while (it != records.tensor_waits.end() && it->consumer == id) {
+            for (uint32_t i = 0; i < it->count; ++i) {
+                const auto writer = records.notifications.at(it->notify_index + i).producer;
+                const auto &prior = result.at(writer);
+                if (it->block == WseTensorWait::ALL_BLOCKS) parents.insert(parents.end(), prior.begin(), prior.end());
+                else blocks.at(it->block).insert(prior.begin(), prior.end());
+            }
+            ++it;
+        }
+        for (auto parent : blocks.front())
+            if (std::all_of(blocks.begin() + 1, blocks.end(), [&](const auto &b) {
+                    return b.count(parent);
+                }))
+                parents.push_back(parent);
+        std::sort(parents.begin(), parents.end());
+        parents.erase(std::unique(parents.begin(), parents.end()), parents.end());
+    }
+    return result;
+}
+
 // A slot is reusable only after every task using its current declaration
 // has completed. Calendar ticks alone do not order independent Cores.
 bool groups_ordered(
-    const std::vector<wse::CalendarTask> &tasks, const std::vector<uint32_t> &before, const std::vector<uint32_t> &after
+    const TaskParents &parents, const std::vector<uint32_t> &before, const std::vector<uint32_t> &after
 ) {
     if (before.back() >= after.front()) return false;
     for (auto user : after) {
-        auto pending = tasks[user].waits;
+        auto pending = parents[user];
         std::vector<bool> visited(user);
         while (!pending.empty()) {
             auto ref = pending.back();
             pending.pop_back();
             if (ref < before.front() || visited[ref]) continue;
             visited[ref] = true;
-            const auto &waits = tasks[ref].waits;
+            const auto &waits = parents[ref];
             pending.insert(pending.end(), waits.begin(), waits.end());
         }
         for (auto prior : before)
@@ -487,6 +533,7 @@ bool allocate_group_slots(
     uint32_t region_cores
 ) {
     const auto &definitions = records.groups;
+    const auto parents = group_predecessors(tasks, records);
     std::vector<std::vector<uint32_t>> users(plans.size());
     std::vector<uint32_t> order;
     for (uint32_t task = 0; task < tasks.size(); ++task) {
@@ -515,8 +562,11 @@ bool allocate_group_slots(
     std::vector<uint32_t> next(plans.size(), UINT32_MAX), seen(plans.size(), UINT32_MAX);
     for (auto index : order) {
         auto &prior = last[plans[index].id];
-        if (prior != UINT32_MAX && !groups_ordered(tasks, users[prior], users[index])) {
-            std::fprintf(stderr, "WSE Group %u redefined without ordering all prior users\n", plans[index].id);
+        if (prior != UINT32_MAX && !groups_ordered(parents, users[prior], users[index])) {
+            std::fprintf(
+                stderr, "WSE Group %u redefined without ordering all prior users (tasks %u to %u)\n", plans[index].id,
+                users[prior].back(), users[index].front()
+            );
             return false;
         }
         prior = index;
@@ -526,7 +576,7 @@ bool allocate_group_slots(
         auto match = [&](auto &&self, uint32_t current) -> bool {
             for (auto it = pool.declarations.rbegin(); it != pool.declarations.rend(); ++it) {
                 const auto previous = *it;
-                if (seen[previous] == index || !groups_ordered(tasks, users[previous], users[current])) continue;
+                if (seen[previous] == index || !groups_ordered(parents, users[previous], users[current])) continue;
                 seen[previous] = index;
                 if (next[previous] == UINT32_MAX || self(self, next[previous])) {
                     next[previous] = current;
@@ -814,7 +864,8 @@ bool create_scheduler_state(
     wse::CoreCalendar calendar;
     do {
         if (!wse::build_core_calendar(
-                tasks, core_count, calendar, notifications, tensor_waits, uses, launch_records.local_order
+                tasks, core_count, calendar, notifications, tensor_waits, uses, launch_records.local_order,
+                launch_records.block_order
             ) ||
             !wse::validate_core_calendar(calendar, tasks, block_plans, core_count)) {
             LOG_ERROR("WSE failed to plan the Core calendar");

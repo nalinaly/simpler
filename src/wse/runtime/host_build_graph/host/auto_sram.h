@@ -38,8 +38,8 @@ public:
     bool active() const { return !pools_.empty(); }
     simpler::hbg::Tensor create(uint32_t core, const TensorCreateInfo &info, DepMode mode);
     void track_block(
-        const CoreTaskArgs &args, int32_t task, uint32_t block_id, bool sync_start, std::vector<TaskId> &deps,
-        WseLaunchRecords &records
+        const CoreTaskArgs &args, int32_t task, uint32_t block_id, bool sync_start, const WseLaunchSpec &launch,
+        std::vector<TaskId> &deps, WseLaunchRecords &records
     );
     void prepare(OrchestratorState &orch, WseLaunchRecords &records, int32_t count);
 
@@ -86,12 +86,14 @@ private:
         bool landing{};
         int32_t first{}, last{};
         std::vector<Round> rounds{};
+        uint32_t forwarder{UINT32_MAX};
     };
     struct Access {
         uint64_t begin, end;
         int32_t task, version;
         bool write, manual;
         size_t block;
+        uint32_t local_core{UINT32_MAX};
     };
     struct OrderCheck {
         int32_t before, after;
@@ -117,7 +119,8 @@ private:
     };
     Origin external_input(uint64_t start, uint64_t bytes, bool write) const;
     void track_delivery(Root &root, const Access &op, uint32_t slot, WseLaunchRecords &records);
-    void access(uint64_t key, Access op, bool read, bool initialized, std::vector<TaskId> &deps);
+    void
+    access(uint64_t key, Access op, bool read, bool initialized, std::vector<TaskId> &deps, WseLaunchRecords &records);
 
 public:
     // Only owned logical storage survives orchestration and resource retries.

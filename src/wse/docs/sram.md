@@ -331,6 +331,13 @@ The usual DMA endpoint and per-PE ticket limits apply. Direct DMA port
 calls must use the executing physical PE ID. A logical rank can differ
 from the PE ID when a Block uses a subset of the Core's PEs.
 
+The [DDF copy Kernel](../runtime/host_build_graph/common/ddf/copy.h)
+uses `wse::tstore_copy(args, output, src, bytes, offset)` to load valid
+lanes from local SRAM and write an output view. One successful call adds
+`bytes` to the receiver's counter. A local term can participate in the
+same threshold as remote terms. The raw `wse::tstore_bytes` variant
+uses the byte counter in the destination SRAM window directly.
+
 For synchronous register-to-SRAM stores, include
 [`<wse/tensor_store.h>`](../platform/include/wse/tensor_store.h).
 Pass a tile and an optional byte offset into the original output.

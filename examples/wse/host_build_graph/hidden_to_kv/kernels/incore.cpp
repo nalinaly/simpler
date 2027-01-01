@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "tensor.h"
-#include <wse/dma.h>
+#include <wse/tensor_store.h>
 
 extern "C" void kernel_entry(int64_t *args) {
     const auto &local = *reinterpret_cast<const Tensor *>(args[0]);
@@ -19,5 +19,5 @@ extern "C" void kernel_entry(int64_t *args) {
         ++packet[i];
 
     // The original output descriptor identifies the notification counter.
-    wse::dma_with_notify_sync(args, dst, reinterpret_cast<uint64_t>(packet), dst.nbytes());
+    wse::tstore_copy(args, dst, reinterpret_cast<uint64_t>(packet), dst.nbytes());
 }

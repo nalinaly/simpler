@@ -9,6 +9,7 @@
 """Exercise the three MLA handoffs independently of the backbone kernels."""
 
 import json
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -73,28 +74,60 @@ def test_mla_handoff(tmp_path, st_platform, st_device_ids, op, sources, targets,
         memory.free_local([*src, *dst])
     cal = json.loads((tmp_path / "calendar.json").read_text())
     assert all(task["kind"] == "compute" for task in cal["bindings"])
-    assert len(cal["bindings"]) == {229: 80, 226: 4, 216: 33}[op]
     roots = json.loads((tmp_path / "wse_sram.json").read_text())["intermediates"]
     assert {v["core"] for v in roots} == set(targets)
     assert len(roots) == len(targets)
     chip = json.loads((tmp_path / "chip_swimlane_records.json").read_text())
-    sends = [r for r in chip["dma_records"] if r["phase"] == "submit"]
-    assert all(r["src_core"] != r["dst_core"] for r in sends)
-    assert sum(r["row_bytes"] for r in sends) == {229: 40 * 80 * 1024, 226: 79 * 132 + 63 * 10560, 216: 2540 * 1024}[op]
-    assert sum(r.get("notify_bytes", 0) for r in sends) == {229: 40 * 80 * 1024, 226: 63 * 10560, 216: 60 * 32768}[op]
+    assert not chip.get("dma_records")
+    # Every completed output is visible to its reader, including local terms.
+    sends = {}
+    for core, lane in enumerate(cal["cores"]):
+        for row in lane:
+            for w in row.get("tensor_waits", ()):
+                assert w["core"] == core
+                writer = cal["bindings"][w["task"]]["blocks"][w["block"]]
+                assert writer["views"][w["slot"]]["bytes"] == w["bytes"]
+                sends[w["task"], w["block"], w["slot"]] = writer["core"], core, w["bytes"]
     if op == 229:
+        assert len(cal["bindings"]) == 80
+        assert len(sends) == 40 * 80 and all(n == 1024 for _, _, n in sends.values())
         for c in targets:
             readers = cal["cores"][c]
             assert [r["tensor_waits"][0]["target"] for r in readers] == [2048 * i for i in range(1, 41)]
             assert len({w["counter"] for r in readers for w in r["tensor_waits"]}) == 1
-    else:
-        last = {v["core"]: v["last_task"] for v in roots}
-        for i, c in enumerate(targets):
-            reader = next(r for r in cal["cores"][c] if r["task"] == last[c])
-            first = (i // 5 % 2) * 32
-            mixed = c == targets[0] if op == 226 else c in sources[first : first + 32]
-            if mixed:
-                assert len(reader["waits"]) == 1 and not reader.get("tensor_waits")
-            else:
-                assert not reader["waits"]
-                assert {w["target"] for w in reader["tensor_waits"]} == {expected.shape[1]}
+        return
+
+    # Compare the published TSTORE graph as a multiset. QR has a binary tree,
+    # compact Query has sixteen independent chains of five receivers each.
+    actual = Counter(sends.values())
+    expected_edges = Counter()
+    last = {v["core"]: v["last_task"] for v in roots}
+    size, fanout = (64, 2) if op == 226 else (5, 1)
+    payload = expected.shape[1]
+    for start in range(0, len(targets), size):
+        group = targets[start : start + size]
+        root = group[0]
+        first = (start // size % 2) * 32
+        owners = sources if op == 226 else sources[first : first + 32]
+        for src in owners:
+            for part_bytes in (128, 4) if op == 226 else (1024,):
+                expected_edges[src, root, part_bytes] += 1
+        for i, c in enumerate(group):
+            if i:
+                expected_edges[group[(i - 1) // fanout], c, payload] += 1
+            rows = cal["cores"][c]
+            reader = next(r for r in rows if r["task"] == last[c])
+            assert not reader["waits"]
+            assert {w["target"] for w in reader["tensor_waits"]} == {payload}
+            children = group[fanout * i + 1 : fanout * (i + 1) + 1]
+            if children:
+                relays = [
+                    r
+                    for r in rows
+                    if r["task"] != last[c]
+                    and cal["bindings"][r["task"]]["blocks"][r["block"]]["views"][1]["bytes"] == payload
+                ]
+                assert len(relays) == len(children)
+                assert all(r["tick"] < reader["tick"] for r in relays)
+                assert reader["ready_checks"] == 0
+    assert actual == expected_edges

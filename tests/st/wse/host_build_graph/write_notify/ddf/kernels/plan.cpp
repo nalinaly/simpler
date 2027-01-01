@@ -33,6 +33,28 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         if (mode == 1) after.push_back(reader);
         ddf::gather_into(copy, dst, {{2, c}, {1, b}}, after);
         ddf::submit(copy, {{3, dst, out3}});
+    } else if (mode >= 6) {
+        // Rebinding a Group requires a completion prerequisite common to both readers.
+        const TensorCreateInfo info(c.shapes, c.ndims, c.dtype);
+        auto x = rt_wse_tensor(0, info, DepMode::DATA_DRIVEN);
+        auto y = rt_wse_tensor(3, info, DepMode::DATA_DRIVEN);
+        auto scratch = rt_wse_tensor(4, info);
+        rt_define_wse_group(0, {{2, 0}});
+        CoreTaskArgs prior;
+        prior.add_input(c);
+        prior.add_output(mode == 8 ? x : scratch);
+        auto done = rt_submit_wse_task(copy, prior, {.placement = {{2}}, .group_ids = {0}}).task_id();
+        if (mode != 8) ddf::submit(copy, {{2, c, x}}, {done});
+        if (mode == 7) ddf::submit(copy, {{2, c, y}});
+        else ddf::submit(copy, {{2, c, y}}, {done});
+        rt_define_wse_group(0, {{0, 0}, {3, 0}});
+        CoreTaskArgs group, left, right;
+        left.add_input(x);
+        left.add_output(out0);
+        right.add_input(y);
+        right.add_output(out3);
+        group.launch_spec.set_block_num(2);
+        rt_submit_wse_task(copy, group, {.placement = {{0}, {3}}, .block_args = {&left, &right}, .group_ids = {0}});
     } else {
         // Reverse physical submission order. The logical ranks determine accumulation order.
         const unsigned rank = mode == 4 ? 1 : 2;
