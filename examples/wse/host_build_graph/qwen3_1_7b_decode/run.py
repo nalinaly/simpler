@@ -22,14 +22,14 @@ from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig, ChipCallable, CoreCallable, TaskArgs
+from simpler.task_interface import CallConfig, CoreCallable, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
+from simpler.wse._arena import build_hbg_callable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.scene_test import add_wse_trace_options
 
 from .deployment import (
-    ARCHIVE_BYTES_PER_BLOCK,
     CONTEXT,
     CORES,
     HEAD,
@@ -40,9 +40,10 @@ from .deployment import (
     LAYERS,
     OUTPUT_COLUMN_CUTS,
     PHASES,
+    QKV_CORES,
+    SCRATCH_BYTES,
     SCRATCH_OFFSET,
     SINGLE_LAYER_SCRATCH_BYTES,
-    SYNC_ROLES,
     VOCAB,
     Scratch,
     hidden_archive_core,
@@ -51,15 +52,17 @@ from .deployment import (
 )
 from .gate_projection import GATE_COLUMN_SPLIT, PES
 from .output_projection import EMBEDDING_RECORD_CUTS, QKV_COLUMN_CUTS, output_compute_ranks
+from .split import Decode
 
-SYNC_BYTES = LAYERS * SYNC_ROLES * CORES * 4 * 4
-DOWN_RANK_BITS = 6
-DOWN_GROUPS_PER_WORD = 2
-DOWN_WORDS_PER_LAYER = PES // DOWN_GROUPS_PER_WORD
+WIRE_WORDS_PER_CORE = 48
+SYNC_BYTES = CORES * (64 + 2 * PES + WIRE_WORDS_PER_CORE) * 4
+EMBEDDING_POOL_BYTES = 4096
+EMBEDDING_MODES = ("auto", "data-driven", "ddf")
+SPLIT = ("task", "distensor", "incore")
 KERNELS = Path(__file__).resolve().parent / "kernels"
-LAYER_STAGES = {"OUTPUT_PROJECTION": 1000, "GATE_UP": 1001, "DOWN": 1002}
 SWIMLANE_TASK_NAMES = {
     "EMBED": "Embedding",
+    "EMBED_DELIVERY": "Embedding delivery",
     "QKV": "QKV",
     "ATTENTION": "Attention",
     "O_FFN_DOWN": "Output + FFN + Down",
@@ -76,28 +79,58 @@ def write_json(path, value):
     path.write_text(json.dumps(value, separators=(",", ":")) + "\n")
 
 
-def build(output=None):
+def embedding_pools(token, mode):
+    if not 0 <= token < VOCAB:
+        raise ValueError("embedding token is outside the vocabulary")
+    if mode is None:
+        return {}
+    if mode not in EMBEDDING_MODES + SPLIT:
+        raise ValueError("unknown embedding dependency mode")
+    pools = {c: (640 if mode == "task" else 16) * 1024 for c in range(CORES)}
+    if mode == "ddf":
+        owner = next(c for c in range(CORES) if token // 32 < VOCAB // 32 * (c + 1) // CORES)
+        pools[owner] += QKV_CORES * (EMBEDDING_POOL_BYTES + 64)
+    return pools
+
+
+def build(output, *, pools, graph):
     compiler = KernelCompiler("wsesim")
     includes = compiler.get_orchestration_include_dirs("host_build_graph")
-    image = compiler.compile_incore(str(KERNELS / "compute.cpp"), core_type="", extra_include_dirs=includes)
-    core = CoreCallable.build(signature=[D.IN] * 8, binary=image)
-    orch = compiler.compile_orchestration("host_build_graph", str(KERNELS / "orchestration.cpp"))
+
+    graph.write(output / "routes.h")
+    includes = [*includes, str(output.resolve())]
+    # Optional activation and carry inputs precede the scalar payload. A missing
+    # input occupies a null scalar slot, never an artificial Tensor dependency.
+    kernels = [("phase.cpp", [D.INOUT] + [D.IN] * count + [D.SCALAR] * (12 - count)) for count in range(3)] + [
+        ("copy.cpp", [D.IN, D.OUT]),
+        ("embedding.cpp", [D.IN, D.OUT, D.SCALAR, D.SCALAR]),
+    ]
+    children, images = [], {}
+    for index, (source, signature) in enumerate(kernels):
+        if source not in images:
+            images[source] = compiler.compile_incore(str(KERNELS / source), core_type="", extra_include_dirs=includes)
+        children.append((index, CoreCallable.build(signature=signature, binary=images[source])))
+    hashes = {name: hashlib.sha256(image).hexdigest() for name, image in images.items()}
+    orch = compiler.compile_orchestration(
+        "host_build_graph", str(KERNELS / "split.cpp"), extra_include_dirs=[str(output.resolve())]
+    )
     if output is not None:
         write_json(
             output / "images.json",
             {
-                "kernel_sha256": hashlib.sha256(image).hexdigest(),
+                "kernel_sha256": hashes["phase.cpp"],
+                "kernels": hashes,
                 "orchestration_sha256": hashlib.sha256(orch).hexdigest(),
                 "sources": {
                     p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(KERNELS.iterdir()) if p.is_file()
                 },
             },
         )
-    return ChipCallable.build(
-        signature=[D.IN] * (7 + CORES + LAYERS * DOWN_WORDS_PER_LAYER),
-        func_name="aicpu_orchestration_entry",
-        binary=orch,
-        children=[(0, core)],
+    program = dict(func_name="aicpu_orchestration_entry", binary=orch, children=children)
+    return build_hbg_callable(
+        signature=[D.INOUT] * CORES + [D.SCALAR] * (3 + CORES),
+        pools=pools.items(),
+        **program,
     )
 
 
@@ -111,42 +144,13 @@ def scratch_data(worker, address, name, dtype, count):
     return copy_at(worker, address + SCRATCH_OFFSET + getattr(Scratch, name).offset, dtype, count)
 
 
-def read_hidden_archive(worker, windows, layer, *, packed=False):
-    blocks = HIDDEN // 32
-    packet_size = ARCHIVE_BYTES_PER_BLOCK * blocks
-    offset = SCRATCH_OFFSET + Scratch.hidden_archive.offset + layer * packet_size
-    lane_bytes = packet_size // 4
-    owners = [windows[hidden_archive_core(layer, lane, packed)] for lane in range(4)]
-    if packed:
-        offset = SCRATCH_OFFSET + Scratch.hidden_fallback.offset + layer * HIDDEN * 2
-        width = HIDDEN // 4
-        return torch.cat(
-            [
-                copy_at(worker, owner + offset + lane * width * 2, torch.bfloat16, width)
-                for lane, owner in enumerate(owners)
-            ]
-        )
-    compact = b"".join(
-        bytes(copy_at(worker, root + offset + lane * lane_bytes, torch.uint8, lane_bytes).tolist())
-        for lane, root in enumerate(owners)
+def read_hidden_archive(worker, windows, layer):
+    offset = SCRATCH_OFFSET + Scratch.hidden_fallback.offset + layer * HIDDEN * 2
+    width = HIDDEN // PES
+    owners = [windows[hidden_archive_core(layer, lane, True)] for lane in range(PES)]
+    return torch.cat(
+        [copy_at(worker, owner + offset + lane * width * 2, torch.bfloat16, width) for lane, owner in enumerate(owners)]
     )
-    data = bytearray(HIDDEN * 2)
-    for block in range(blocks):
-        start = block * ARCHIVE_BYTES_PER_BLOCK
-        packet = compact[start : start + ARCHIVE_BYTES_PER_BLOCK]
-        if packet[0] == 255:
-            fallback = SCRATCH_OFFSET + Scratch.hidden_fallback.offset + layer * HIDDEN * 2 + block * 64
-            root = owners[block // (blocks // 4)]
-            data[block * 64 : (block + 1) * 64] = bytes(copy_at(worker, root + fallback, torch.uint8, 64).tolist())
-            continue
-        low = packet[0]
-        for j in range(32):
-            sign_fraction = packet[1 + j]
-            delta = (packet[33 + j // 2] >> (4 * (j % 2))) & 15
-            exponent = 0 if delta == 0 else low + delta - 1
-            value = ((sign_fraction & 128) << 8) | (exponent << 7) | (sign_fraction & 127)
-            struct.pack_into("<H", data, (block * 32 + j) * 2, value)
-    return torch.frombuffer(data, dtype=torch.bfloat16)
 
 
 def kv_offset(layer, group, kind, position):
@@ -171,7 +175,7 @@ def memory_annotations(layout, restored_scratch_bytes):
         kind = "activation"
         if name == "kv_page":
             kind = "kv_cache"
-        elif name in ("ffn_tiles", "gate_lengths", "gemv_alignment"):
+        elif name in ("ffn_tiles", "gate_lengths", "gemv_alignment", "arrivals"):
             kind = "runtime_sync"
         cursor = start + field["bytes"]
         scratch.append((name, kind, start, cursor))
@@ -209,52 +213,38 @@ def stage_range(layer):
     return (0 if layer == 0 else 1, len(PHASES) if layer == LAYERS - 1 else PHASES.index("O_FFN_DOWN") + 1)
 
 
-def plan_calendar(layers, stages=None):
-    plan = []
-    resident = len(layers) > 1
-    layer = layers[0]
-    if resident:
-        plan.append({"layer": layer, "stage": PHASES.index("EMBED"), "name": "EMBED"})
-        for layer in layers:
-            for name in ("QKV", "ATTENTION"):
-                for head in range(KV_HEADS):
-                    plan.append({"layer": layer, "stage": PHASES.index(name), "name": name, "kv_head": head})
-            for group in range(len(OUTPUT_COLUMN_CUTS) - 1):
-                plan.append(
-                    {
-                        "layer": layer,
-                        "stage": LAYER_STAGES["OUTPUT_PROJECTION"],
-                        "name": "OUTPUT_PROJECTION",
-                        "column_group": group,
-                    }
-                )
-            for name, partition in (("GATE_UP", "collector_band"), ("DOWN", "column_group")):
-                for group in range(PES):
-                    plan.append({"layer": layer, "stage": LAYER_STAGES[name], "name": name, partition: group})
-        for name in ("VOCAB", "LOCAL_BEST", "GREEDY"):
-            plan.append({"layer": layer, "stage": PHASES.index(name), "name": name})
-        return [{"task_id": index, **task} for index, task in enumerate(plan)]
+def select_stages(graph, layer, stages):
+    """Keep the original seven diagnostic checkpoints using the full decode placement.
+
+    A snapshot contains scratch only. Finish transfers within their producer
+    stage so a resumed Worker does not need the predecessor's SRAM pool.
+    """
     begin, end = stage_range(layer)
     if stages:
         first, stop = map(int, stages.split(":"))
-        if resident or not begin <= first < stop <= end:
+        if not begin <= first < stop <= end:
             raise ValueError("stage interval outside this layer's calendar")
         begin, end = first, stop
-    for stage in range(begin, end):
-        name = PHASES[stage]
-        task = {"layer": layer, "stage": stage, "name": name}
-        if name in ("QKV", "ATTENTION"):
-            for head in range(KV_HEADS):
-                plan.append(
-                    {
-                        "task_id": len(plan),
-                        **task,
-                        "kv_head": head,
-                    }
-                )
+    selected, tasks = [], []
+    for info, task in zip(graph.plan, graph.tasks, strict=True):
+        if info["layer"] != layer:
+            continue
+        name = info["name"]
+        if name in PHASES:
+            phase = PHASES.index(name)
         else:
-            plan.append({"task_id": len(plan), **task})
-    return plan
+            phase = {
+                "HIDDEN_GATHER": 0,
+                "QKV_CARRY": 1,
+                "CONTEXT_GATHER": 2,
+                "VOCAB_GATHER": 4,
+                "CANDIDATES": 5,
+            }.get(name, 3)
+        if begin <= phase < end:
+            selected.append(dict(info, stage=phase))
+            tasks.append(task)
+    graph.debug = True
+    graph.plan, graph.tasks = selected, tasks
 
 
 def restore_layer(worker, windows, global_mem, first, state, previous_hidden, token, position):
@@ -277,47 +267,21 @@ def restore_layer(worker, windows, global_mem, first, state, previous_hidden, to
             worker.copy_to(window + SCRATCH_OFFSET + Scratch.hidden.offset, previous_hidden)
 
 
-def down_placement_words(metadata, layers):
-    words = [0] * (LAYERS * DOWN_WORDS_PER_LAYER)
-    if len(layers) == 1:
-        return words
-    for layer in layers:
-        root = root_core(layer)
-        ranks = [rank for group in metadata[0].down_ranks[layer] for rank in group]
-        owners = {(root + rank) % CORES for rank in ranks}
-        deployed = {core for core, place in enumerate(metadata) if place.layers[layer].down}
-        if len(owners) != PES * PES or owners != deployed or any(rank >= CORES for rank in ranks):
-            raise ValueError(f"Layer {layer}: Down calendar placement differs from weight placement")
-        ranks_per_word = PES * DOWN_GROUPS_PER_WORD
-        for word in range(DOWN_WORDS_PER_LAYER):
-            start = word * ranks_per_word
-            words[layer * DOWN_WORDS_PER_LAYER + word] = sum(
-                rank << (DOWN_RANK_BITS * index) for index, rank in enumerate(ranks[start : start + ranks_per_word])
-            )
-    return words
-
-
-def launch_calendar(worker, handle, windows, global_mem, plan, token_at_position, level, target, down_words):
+def launch_calendar(worker, handle, windows, global_mem, plan, token_at_position, level, target):
     token, position = token_at_position
-    first, last = plan[0], plan[-1]
     args = TaskArgs()
-    for scalar in [
-        global_mem.base,
-        first["layer"],
-        last.get("end_layer", last["layer"] + 1),
-        token,
-        position,
-        first["stage"],
-        last["stage"] + 1,
-        *(w.base for w in windows),
-        *down_words,
-    ]:
+    for window in windows:
+        span = window.tensor(shapes=(SCRATCH_OFFSET + SCRATCH_BYTES,), dtype=DataType.UINT8)
+        args.add_tensor(span, TensorArgType.INOUT)
+    for scalar in (global_mem.base, token, position, *(w.base for w in windows)):
         args.add_scalar(scalar)
     write_json(target / "phase_names.json", plan)
     if level:
         task_names = {}
         for task in plan:
-            name = f"L{task['layer']:02d} · {SWIMLANE_TASK_NAMES[task['name']]}"
+            name = f"L{task['layer']:02d} · {SWIMLANE_TASK_NAMES.get(task['name'], task['name'])}"
+            if "part" in task:
+                name = f"{name} · {task['part']}"
             if "kv_head" in task:
                 name = f"{name} · KV head {task['kv_head']}"
             if "collector_band" in task:
@@ -400,7 +364,7 @@ def run(options):
     layers = list(range(LAYERS)) if options.layer is None else [options.layer]
     if options.stages is not None and options.layer is None:
         raise ValueError("--stages requires --layer")
-    binary = build(out)
+    policy = options.communication or ("incore" if options.layer is None else "task")
     worker = Worker(WorkerSpec(2, device_id=options.device), runtime="host_build_graph", platform="wsesim")
     worker.init()
     try:
@@ -409,7 +373,7 @@ def run(options):
         global_mem = memory.get_base_addr(memory="global")
         if global_mem.nbytes < KV_BYTES:
             raise ValueError(f"Global KV cache requires {KV_BYTES} bytes")
-        meta, layout = upload_weights(worker, windows, options.model, layers[0], head_owned_qkv=len(layers) > 1)
+        meta, layout = upload_weights(worker, windows, options.model, head_owned_qkv=True)
         geometry = {
             "cores": layout,
             "scratch_offset": SCRATCH_OFFSET,
@@ -429,87 +393,124 @@ def run(options):
             window_bytes=global_mem.nbytes,
             host_copy={"offset": 0, "bytes": cache.nbytes},
         )
-        handle = worker.register(binary)
+        graph = Decode(meta, policy, lowering=options.lowering, embedding_dep=options.embedding_dep).build(token)
+        if options.layer is not None:
+            select_stages(graph, options.layer, options.stages)
+        blank = torch.zeros(Scratch.arrivals.size, dtype=torch.uint8)
+        for window in windows:
+            worker.copy_to(window + SCRATCH_OFFSET + Scratch.arrivals.offset, blank)
+        pools = embedding_pools(token, graph.embedding_dep if graph.packed else policy)
+        handle = worker.register(build(out, pools=pools, graph=graph))
         state = load_file(str(options.state)) if options.state else None
-        hidden_rows, keys, values = [], [], []
-        norm, logits, greedy = None, None, None
-        plan = plan_calendar(layers, options.stages)
-        down_words = down_placement_words(meta, layers)
+        plan = graph.schedule
         restore_layer(worker, windows, global_mem, plan[0], state, previous_hidden, token, position)
         restored_bytes = SINGLE_LAYER_SCRATCH_BYTES if state is not None else 0
         if previous_hidden is not None:
             restored_bytes = previous_hidden.nbytes
         write_json(out / "memory_annotations.json", memory_annotations(geometry, restored_bytes))
-        launch_calendar(
-            worker, handle, windows, global_mem, plan, (token, position), options.enable_chip_swimlane, out, down_words
-        )
-        collect_ffn_tiles(worker, windows, meta, plan, out)
+
+        def decode(directory):
+            launch_calendar(
+                worker,
+                handle,
+                windows,
+                global_mem,
+                plan,
+                (token, position),
+                options.enable_chip_swimlane,
+                directory,
+            )
+            collect_ffn_tiles(worker, windows, meta, plan, directory)
+            hidden_rows, keys, values = [], [], []
+            norm, logits, greedy = None, None, None
+            stop = plan[-1]["stage"] + 1
+            for layer in layers:
+                root = windows[root_core(layer)]
+                if len(layers) == 1 and stop <= PHASES.index("O_FFN_DOWN"):
+                    hidden = scratch_data(worker, root, "hidden", torch.bfloat16, HIDDEN)
+                else:
+                    hidden = read_hidden_archive(worker, windows, layer)
+                hidden_rows.append(hidden.float())
+                append = torch.stack(
+                    [
+                        torch.stack(
+                            [
+                                copy_at(worker, global_mem + kv_offset(layer, h, k, position), torch.bfloat16, HEAD)
+                                for k in range(2)
+                            ]
+                        )
+                        for h in range(KV_HEADS)
+                    ]
+                )
+                keys.append(append[:, 0].contiguous())
+                values.append(append[:, 1].contiguous())
+                if options.save_state:
+                    scratch = torch.stack(
+                        [copy_at(worker, w + SCRATCH_OFFSET, torch.uint8, SINGLE_LAYER_SCRATCH_BYTES) for w in windows]
+                    )
+                    save_file(
+                        {
+                            "scratch": scratch,
+                            "append": append,
+                            "resume": torch.tensor([layer, stop, token, position]),
+                        },
+                        str(options.save_state),
+                    )
+                if layer == LAYERS - 1 and (len(layers) > 1 or stop == len(PHASES)):
+                    norm, logits, greedy = collect_logits(worker, root, windows, meta)
+
+            actual = {
+                "layer_ids": torch.tensor(layers),
+                "token_id": token_tensor,
+                "position": position_tensor,
+                "hidden_states": torch.stack(hidden_rows),
+                "key_append": torch.stack(keys),
+                "value_append": torch.stack(values),
+            }
+            if logits is not None:
+                actual.update(final_norm=norm, logits=logits, greedy_token=torch.tensor([greedy]))
+            return actual, greedy
+
+        actual, greedy = decode(out)
+        if options.repeat > 1:
+            # Retain the Worker's sync SRAM across calls. A stale ready
+            # word would let a reader consume the next invocation too early.
+            blank = torch.zeros(SCRATCH_BYTES, dtype=torch.uint8)
+            for attempt in range(2, options.repeat + 1):
+                directory = out / f"replay-{attempt}"
+                directory.mkdir()
+                for window in windows:
+                    worker.copy_to(window + SCRATCH_OFFSET, blank)
+                worker.copy_to(global_mem, cache)
+                replay, _ = decode(directory)
+                for key, value in actual.items():
+                    lhs = value.reshape(-1).view(torch.uint8)
+                    rhs = replay[key].reshape(-1).view(torch.uint8)
+                    if not torch.equal(lhs, rhs):
+                        raise RuntimeError(f"Qwen replay {attempt} changed {key}")
+
         trace = json.loads((out / "wse_sram.json").read_text())
         for item, static in zip(layout, trace["cores"][:CORES], strict=True):
             item["capacity"] = static["capacity"]
             item["reserve"] = static["reserve"]
-        stop = plan[-1]["stage"] + 1
-        for layer in layers:
-            root = windows[root_core(layer)]
-            if len(layers) == 1 and stop <= PHASES.index("O_FFN_DOWN"):
-                hidden = scratch_data(worker, root, "hidden", torch.bfloat16, HIDDEN)
-            else:
-                hidden = read_hidden_archive(worker, windows, layer, packed=len(layers) > 1)
-            hidden_rows.append(hidden.float())
-            append = torch.stack(
-                [
-                    torch.stack(
-                        [
-                            copy_at(worker, global_mem + kv_offset(layer, h, k, position), torch.bfloat16, HEAD)
-                            for k in range(2)
-                        ]
-                    )
-                    for h in range(KV_HEADS)
-                ]
-            )
-            keys.append(append[:, 0].contiguous())
-            values.append(append[:, 1].contiguous())
-            if options.save_state:
-                scratch = torch.stack(
-                    [copy_at(worker, w + SCRATCH_OFFSET, torch.uint8, SINGLE_LAYER_SCRATCH_BYTES) for w in windows]
-                )
-                save_file(
-                    {
-                        "scratch": scratch,
-                        "append": append,
-                        "resume": torch.tensor([layer, stop, token, position]),
-                    },
-                    str(options.save_state),
-                )
-            if layer == LAYERS - 1 and (len(layers) > 1 or stop == len(PHASES)):
-                norm, logits, greedy = collect_logits(worker, root, windows, meta)
-
         write_json(out / "layout.json", geometry)
-
-        actual = {
-            "layer_ids": torch.tensor(layers),
-            "token_id": token_tensor,
-            "position": position_tensor,
-            "hidden_states": torch.stack(hidden_rows),
-            "key_append": torch.stack(keys),
-            "value_append": torch.stack(values),
-        }
-        if logits is not None:
-            actual.update(final_norm=norm, logits=logits, greedy_token=torch.tensor([greedy]))
         save_file(actual, str(out / "actual.safetensors"))
+        packed = graph.packed
+        split_format = "lossless_bf16" if packed else "raw_bf16"
         write_json(
             out / "manifest.json",
             {
                 "model": "Qwen3-1.7B",
+                "repeat": options.repeat,
                 "mode": options.mode,
                 "attention_output": "row_sharded",
-                "attention_residual": "lane_archive_pull",
+                "attention_residual": split_format,
                 "ffn_output": "row_sharded",
-                "ffn_input": "compact_archive_pull",
-                "ffn_stream": options.layer is None,
+                "ffn_input": split_format,
+                "ffn_stream": False,
                 "down_column_groups": len(layers) > 1,
                 "down_chunk_schedule": len(layers) > 1,
-                "packed_down_carry": len(layers) > 1,
+                "packed_down_carry": packed,
                 "ffn_collectors": [list(meta[0].ffn_collectors[layer]) for layer in layers] if len(layers) > 1 else [],
                 "down_column_cuts": [list(cuts) for cuts in meta[0].down_cuts] if len(layers) > 1 else [],
                 "down_group_cores": [
@@ -518,48 +519,54 @@ def run(options):
                 ]
                 if len(layers) > 1
                 else [],
-                "packed_residual": len(layers) > 1,
-                "residual_exponent_prefix": len(layers) > 1,
-                "residual_last_writer": len(layers) > 1,
-                "shared_hidden_rms": len(layers) > 1,
-                "shared_attention_rms": len(layers) > 1,
+                "packed_residual": packed,
+                "residual_exponent_prefix": packed,
+                "residual_last_writer": False,
+                "shared_hidden_rms": False,
+                "shared_attention_rms": False,
                 "cached_attention_exponents": len(layers) > 1,
                 "attention_query_pair_ready": len(layers) > 1,
                 "attention_early_value_prefetch": len(layers) > 1,
                 "kv_page_rows": KV_PAGE_ROWS,
-                "attention_rms_last_publisher": len(layers) > 1,
-                "gate_up_early_compute": len(layers) > 1,
+                "attention_rms_last_publisher": False,
+                "gate_up_early_compute": False,
                 "gate_columns": [list(meta[0].gate_partners[layer]) for layer in layers] if len(layers) > 1 else [],
                 "gate_column_split": GATE_COLUMN_SPLIT if len(layers) > 1 else 0,
-                "packed_gate_carry": len(layers) > 1,
-                "ffn_coalesced_upload": len(layers) > 1,
-                "direct_ffn_spill": len(layers) > 1,
-                "ffn_local_edges": len(layers) > 1,
+                "packed_gate_carry": packed,
+                "ffn_coalesced_upload": False,
+                "direct_ffn_spill": False,
+                "ffn_local_edges": False,
                 "down_local_prefix": len(layers) > 1,
                 "down_singleton_prefix": len(layers) > 1,
                 "down_local_segments": len(layers) > 1,
                 "ffn_first_shards": [list(meta[0].ffn_first_shards[layer]) for layer in layers]
                 if len(layers) > 1
                 else [],
-                "ffn_collector_trim": len(layers) > 1,
+                "ffn_collector_trim": False,
                 "head_owned_qkv": len(layers) > 1,
-                "packed_embedding": len(layers) > 1,
+                "packed_embedding": False,
+                "embedding_dep": graph.embedding_dep if packed else None,
+                "split_graph": not graph.fuse_delivery,
+                "logical_steps": len(graph.tasks),
+                "logical_cross_core_bytes": graph.logical_cross_core_bytes if not graph.debug else None,
+                "lowering": graph.lowering,
+                "communication": policy,
                 "fused_first_attention": False,
                 "embedding_qkv_columns": len(layers) > 1,
-                "embedding_record_cuts": EMBEDDING_RECORD_CUTS if len(layers) > 1 else (),
+                "embedding_record_cuts": EMBEDDING_RECORD_CUTS if packed else (),
                 "qkv_chunk_schedule": len(layers) > 1,
                 "qkv_column_cuts": QKV_COLUMN_CUTS if len(layers) > 1 else (),
-                "qkv_rotary_reuse": len(layers) > 1,
-                "down_within_ffn": len(layers) == 1,
+                "qkv_rotary_reuse": False,
+                "down_within_ffn": False,
                 "hidden_archive_cores": [
-                    [hidden_archive_core(layer, lane, len(layers) > 1) for lane in range(4)] for layer in range(LAYERS)
+                    [hidden_archive_core(layer, lane, True) for lane in range(4)] for layer in range(LAYERS)
                 ],
                 "cross_layer_pipeline": False,
                 "resident_decoder": False,
                 "resident_tail": False,
                 "layer_calendar": len(layers) > 1,
-                "output_tail_carry": len(layers) > 1,
-                "output_carry_pes": 2 if len(layers) > 1 else 0,
+                "output_tail_carry": False,
+                "output_carry_pes": PES,
                 "output_context_slices": len(layers) > 1,
                 "raw_local_inputs": len(layers) > 1,
                 "output_context_chunk_schedule": len(layers) > 1,
@@ -567,7 +574,7 @@ def run(options):
                 "output_ranks": [list(output_compute_ranks(layer > layers[0])) for layer in layers]
                 if len(layers) > 1
                 else [],
-                "hidden_input": "compact_archive_pull",
+                "hidden_input": split_format,
                 "case": options.case,
                 "token_id": token,
                 "position": position,
@@ -575,7 +582,7 @@ def run(options):
                 "stages": options.stages,
                 "layer_input": "device"
                 if options.layer is None
-                else ("snapshot" if state else "reference" if layer else "embedding"),
+                else ("snapshot" if state else "reference" if options.layer else "embedding"),
                 "greedy": greedy,
             },
         )
@@ -590,6 +597,24 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--mode", choices=("compact",), default="compact")
     parser.add_argument("--case", choices=("primary", "alternate"), default="primary")
+    parser.add_argument(
+        "--embedding-dep",
+        choices=EMBEDDING_MODES,
+        help="Use in-kernel DMA with per-Block arrivals (default), task completion (auto), or a DDF delivery task",
+    )
+    parser.add_argument(
+        "--communication",
+        choices=SPLIT,
+        help="Full decoder with fused kernels, explicit HBG communications or layout-generated communications",
+    )
+    parser.add_argument(
+        "--lowering",
+        choices=("fused", "split", "stream"),
+        help="DistTensor projection lowering: fused, split or per-PE stream (default)",
+    )
+    parser.add_argument(
+        "--repeat", type=int, default=1, help="Run this full decode repeatedly on one Worker and check bitwise equality"
+    )
     parser.add_argument("--layer", type=int, choices=range(LAYERS))
     parser.add_argument("--stages", help="half-open stage interval FIRST:STOP, with --layer")
     parser.add_argument("--state", type=Path, help="resume an explicitly saved single-layer scratch image")
@@ -598,6 +623,16 @@ def main():
     parser.add_argument("--enable-chip-swimlane", nargs="?", const=4, default=0, type=int, choices=range(5))
     add_wse_trace_options(parser.add_argument)
     options = parser.parse_args()
+    if options.repeat < 1 or (options.repeat > 1 and options.layer is not None):
+        parser.error("--repeat needs a positive count and a full decode for multiple calls")
+    if options.lowering and options.communication != "distensor":
+        parser.error("--lowering requires --communication distensor")
+    if options.communication and options.layer is not None:
+        parser.error("--communication requires full decode")
+    if options.communication and options.embedding_dep:
+        parser.error("choose --communication or the embedding diagnostic --embedding-dep")
+    if options.embedding_dep and options.layer is not None:
+        parser.error("--embedding-dep requires full decode")
     if (options.save_state or options.state) and options.layer is None:
         parser.error("snapshots require --layer")
     memory, sync = options.enable_memory_trace, options.enable_sync_trace

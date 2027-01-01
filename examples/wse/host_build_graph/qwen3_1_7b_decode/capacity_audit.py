@@ -513,6 +513,48 @@ def calendars(run, cores, layout, sram, hw, reserve, resident=False, tail=False)
     require(len(sram["cores"]) == len(cal["cores"]) == hw["core_count"], "Decode physical cores")
     require(not any(cal["cores"][len(cores) :]), "Decode scheduled an unused core")
     pe_calls = 0
+    waits = 0
+    pools = {p["core"]: p for p in sram["hbg_pools"]}
+    peaks = Counter()
+    for root in sram["intermediates"]:
+        pool = pools[root["core"]]
+        require(
+            root["address"] == pool["base"] + root["offset"]
+            and root["offset"] + root["reserved"] <= pool["bytes"] - pool["counter_bytes"]
+            and root["first_task"] <= root["last_task"],
+            "Decode managed SRAM lifetime or extent",
+        )
+        peaks[root["core"]] = max(peaks[root["core"]], root["peak"])
+    cross_core = {}
+    capture = run / "chip_swimlane_records.json"
+    if capture.exists():
+        trace = read(capture)
+        if trace["chip_swimlane_level"] >= 2:
+            issued, done = Counter(), Counter()
+            total = notified = 0
+            for r in trace["dma_records"]:
+                if r["phase"] not in ("submit", "complete"):
+                    continue
+                key = r["core_id"], r["request_id"]
+                if r["phase"] == "complete":
+                    done[key] += 1
+                    continue
+                issued[key] += 1
+                require(
+                    r["core_id"] == r["src_core"] != r["dst_core"] and min(r["src_core"], r["dst_core"]) >= 0,
+                    "Decode DMA must push from local SRAM",
+                )
+                size = r["rows"] * r["row_bytes"]
+                total += size
+                if "notify_bytes" in r:
+                    require(r["notify_bytes"] == size, "Decode short DMA notification")
+                    notified += size
+            require(issued and issued == done, "Decode missing DMA completion")
+            cross_core = {
+                "cross_core_dma_count": sum(issued.values()),
+                "cross_core_dma_bytes": total,
+                "notified_dma_bytes": notified,
+            }
     for cid, c in enumerate(sram["cores"]):
         top = c["base"] + hw["sram_bytes_per_core"]
         require(
@@ -541,11 +583,26 @@ def calendars(run, cores, layout, sram, hw, reserve, resident=False, tail=False)
             require(all(by_offset.get(w["offset"]) == w for w in row["sync_waits"]), "Undeclared calendar wait")
             layer_rows[task_layers[row["task"]]] += 1
             pe_calls += len(pes)
+            for wait in row.get("tensor_waits", ()):
+                pool = pools[cid]
+                slot = wait["counter_id"]
+                require(
+                    wait["core"] == cid
+                    and wait["task"] < row["task"]
+                    and 0 <= slot < pool["counter_count"]
+                    and 0 < wait["bytes"] <= wait["target"] <= pool["counter_values"][slot],
+                    "Invalid receiver-local wait in decoder",
+                )
+                waits += 1
     expected_layers = {0} if tail else {0, 27} if resident else set(range(28))
     require(set(layer_rows) == expected_layers, "Unexpected calendar layer anchors")
     return {
         "layers": [{"layer": layer, "core_calendar_rows": rows} for layer, rows in sorted(layer_rows.items())],
         "submissions": 1,
+        "tensor_waits": waits,
+        "managed_roots": len(sram["intermediates"]),
+        "managed_peak_bytes_per_core": max(peaks.values(), default=0),
+        **cross_core,
         "calendar_word_count": len(words),
         "calendar_end_offset": high,
         "calendar_limit_offset": end,
@@ -556,6 +613,47 @@ def calendars(run, cores, layout, sram, hw, reserve, resident=False, tail=False)
         "reserve_sections_by_kind": dict(counts),
         "distinct_calendar_word_offsets": len(words_used),
     }
+
+
+def verify_schedule(run, manifest, summary):
+    cal = read(run / "calendar.json")
+    phases = read(run / "phase_names.json")
+    mode = manifest["communication"]
+    kinds = Counter()
+    for phase, binding in zip(phases, cal["bindings"], strict=True):
+        require(
+            binding["task"] == phase["task_id"] and binding["kind"] == "compute" and binding["blocks"],
+            "Expected one ordinary kernel invocation per Qwen stage",
+        )
+        role = phase["execution"]
+        if role == "split":
+            role = "compute" if phase["operation"] == "Compute" else "communication"
+        kinds[role] += 1
+        if phase["operation"] == "Reduce":
+            expected = "stream" if mode == "incore" else manifest["lowering"]
+            require(phase["execution"] == expected, "Qwen projection lowering")
+    summary["tasks"] = dict(kinds)
+    summary["fused_deliveries"] = sum("delivery" in phase for phase in phases)
+    if "logical_steps" in manifest:
+        require(len(phases) + summary["fused_deliveries"] == manifest["logical_steps"], "Missing logical delivery")
+    if mode == "task":
+        require(kinds["communication"] and summary["tensor_waits"], "Missing Qwen graph deliveries")
+    elif manifest["embedding_dep"] != "auto":
+        # One destination may be the token owner. It reads the local row directly.
+        qkv = next(p for p in phases if p["name"] == "QKV")
+        readers = [r for c in cal["cores"] for r in c if r["task"] == qkv["task_id"] and r.get("tensor_waits")]
+        require(
+            len(readers) in (31, 32) and all(len(r["tensor_waits"]) == 1 and not r["sync_waits"] for r in readers),
+            "QKV must wait only on its own remote embedding view",
+        )
+        summary["embedding_readers"] = len(readers)
+    logical = manifest["logical_cross_core_bytes"]
+    summary["logical_cross_core_bytes"] = logical
+    if "cross_core_dma_bytes" in summary:
+        physical = summary["cross_core_dma_bytes"]
+        require(0 < physical <= logical, "Qwen DMA exceeds logical bytes")
+        if mode == "task":
+            require(physical == logical, "Incomplete raw BF16 delivery")
 
 
 def audit(run, model, reference, spec):
@@ -585,6 +683,7 @@ def audit(run, model, reference, spec):
     sram = read(run / "wse_sram.json")
     kv_window = global_kv_window(kv, sram)
     calendar = calendars(run, cores, layout, sram, hw, reserve, resident, tail)
+    verify_schedule(run, manifest, calendar)
     kernel_sync_bytes = sram["sync_memory"]["kernel_bytes"]
     require(abi["sync_bytes"] <= kernel_sync_bytes, "Application and calendar sync overlap")
     return {

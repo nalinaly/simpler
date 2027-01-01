@@ -10,10 +10,12 @@
 
 import ctypes as ct
 import json
+from collections import defaultdict
 from contextlib import ExitStack
 
 import torch
 from safetensors import safe_open
+from simpler.wse.distensor import DistTensor, Shard, VerificationError
 
 from .gate_projection import (
     DOWN_ROUND_STEP,
@@ -25,12 +27,14 @@ from .gate_projection import (
     down_group_cores,
     down_tail_cores,
     ffn_first_shards,
+    ffn_row_bounds,
     ffn_widths,
+    gate_columns,
     gate_partners,
     prefer_local_gate_publishers,
     retained_down_prefix,
 )
-from .output_projection import OUTPUT_COLUMN_CUTS, OUTPUT_TAIL_BYTES, QKV_COLUMN_CUTS, output_compute_ranks
+from .output_projection import OUTPUT_COLUMN_CUTS, OUTPUT_TAIL_BYTES, QKV_COLUMN_CUTS, output_compute_ranks, qkv_columns
 
 CORES, LAYERS, HIDDEN, HEAD, KV_HEADS, CONTEXT = 36, 28, 2048, 128, 8, 512
 KV_PAGE_ROWS = (CONTEXT + PES - 1) // PES
@@ -40,7 +44,6 @@ ARCHIVE_BYTES_PER_BLOCK = 49
 CONTEXT_ARCHIVE_BYTES_PER_BLOCK = 53
 FFN_ARCHIVE_BYTES_PER_BLOCK = 53
 HIDDEN_ARCHIVE_RANK = 5
-SYNC_ROLES = 29
 METADATA_BYTES = 8192
 SCRATCH_OFFSET = 96 << 20
 PHASES = (
@@ -129,12 +132,15 @@ class Scratch(ct.Structure):
             ("ffn_spill", ct.c_uint8 * (LAYERS * FFN_SPILL_BYTES)),
             ("output_tail_packet", ct.c_uint8 * (512 + OUTPUT_TAIL_BYTES)),
             ("score_max", ct.c_float * (PES * 2)),
+            ("rms_values", ct.c_float * (LAYERS * 2 * PES)),
+            ("hidden_wire", ct.c_uint16 * HIDDEN),
+            ("arrivals", ct.c_uint32 * (64 + 2 * PES)),
         ]
     )
 
 
 SCRATCH_BYTES = (ct.sizeof(Scratch) + 63) // 64 * 64
-SINGLE_LAYER_SCRATCH_BYTES = (Scratch.best_packet.offset + Scratch.best_packet.size + 63) // 64 * 64
+SINGLE_LAYER_SCRATCH_BYTES = SCRATCH_BYTES
 
 
 def root_core(layer):
@@ -186,6 +192,7 @@ def put_qkv_weights(put, weights, attention, head, lane, partitioned):
 def core_layout(core, checkpoint, sources, bases, *, head_owned_qkv=False, initial_layer=0):
     meta = Metadata()
     meta.local_base[:] = bases
+    meta.initial_layer = initial_layer
     cursor = METADATA_BYTES
     shards = []
 
@@ -311,34 +318,141 @@ def core_layout(core, checkpoint, sources, bases, *, head_owned_qkv=False, initi
     return meta, shards, cursor
 
 
+def _replica_cores(name, head_owned_qkv):
+    if name.endswith(("q_norm.weight", "k_norm.weight")):
+        layer = int(name.split(".")[2])
+        lane = 2 if head_owned_qkv and name.endswith("k_norm.weight") else 0
+        return tuple((root_core(layer) + 4 * head + lane) % CORES for head in range(KV_HEADS))
+    if name == "model.norm.weight" or name.endswith("layernorm.weight"):
+        return range(CORES)
+    return ()
+
+
+def _norm_offset(name: str, meta):
+    if name == "model.norm.weight":
+        return meta.final_norm
+    fields = {"input_layernorm": "pre_norm", "post_attention_layernorm": "post_norm"}
+    role = name.split(".")[-2]
+    return getattr(meta.layers[int(name.split(".")[2])], fields.get(role, role))
+
+
+def _matrix_consumer(name, piece, meta, partitioned):
+    """Recover the slice read by this Core from its kernel arguments and role."""
+    core = piece.core
+    if name == "model.embed_tokens.weight":
+        rows = (meta.vocab_first, meta.vocab_first + meta.vocab_count)
+        return meta.vocab_offset, (rows, (0, HIDDEN))
+    layer = int(name.split(".")[2])
+    rank = (core - root_core(layer)) % CORES
+    weights = meta.layers[layer]
+    proj = name.split(".")[-2].removesuffix("_proj")
+    if proj in ("gate", "up"):
+        partner = meta.gate_partners[layer][core]
+        a, b = sorted((core, abs(partner) - 1 if partner else core))
+        edges = ffn_row_bounds(layer)
+        return getattr(weights, proj), ((edges[a], edges[b + 1]), gate_columns(partner, GATE_COLUMN_SPLIT))
+    if proj in ("o", "down"):
+        if proj == "o":
+            ranks = output_compute_ranks(partitioned and layer > meta.initial_layer)
+            if rank not in ranks:
+                raise VerificationError(f"{name} has no consumer on Core {core}")
+            position, cuts, offset = ranks.index(rank), OUTPUT_COLUMN_CUTS, weights.output
+        else:
+            position, cuts, offset = meta.down_position[layer], meta.down_cuts[layer], weights.down
+            group, lane = divmod(position, PES)
+            if group >= PES or meta.down_ranks[layer][group][lane] != rank:
+                raise VerificationError(f"{name} disagrees with the Down calendar on Core {core}")
+        if partitioned:
+            group, lane = divmod(position, PES)
+            return offset, ((lane * DOWN_ROWS, (lane + 1) * DOWN_ROWS), (cuts[group], cuts[group + 1]))
+        return offset, ((position * OUTPUT_ROWS_PER_CORE, (position + 1) * OUTPUT_ROWS_PER_CORE), (0, cuts[-1]))
+
+    head, lane = divmod(rank, PES)
+    second = int(piece.offset == weights.q1)
+    field = f"q{second}" if proj == "q" else proj
+    row = (2 * head + second if proj == "q" else head) * HEAD
+    width = HEAD if partitioned else HEAD // PES
+    if not partitioned:
+        row += lane * width
+    columns = qkv_columns(rank, QKV_COLUMN_CUTS) if partitioned else (0, HIDDEN)
+    return getattr(weights, field), ((row, row + width), columns)
+
+
+def checked_weight_slices(shapes, plans, *, head_owned_qkv):
+    """Verify the entire deployment before writing any SRAM and return the actual checkpoint slices."""
+    if len(plans) != CORES:
+        raise VerificationError(f"Qwen needs {CORES} weight images")
+    by_name = defaultdict(list)
+    for core, (_, weights, image_end) in enumerate(plans):
+        end = METADATA_BYTES
+        for weight in weights:
+            name, offset, size = weight["name"], weight["offset"], weight["bytes"]
+            if (
+                name not in shapes
+                or offset < end
+                or offset % 64
+                or offset + size > image_end
+                or image_end > SCRATCH_OFFSET
+            ):
+                raise VerificationError(f"Invalid {name} placement on Core {core} at {offset}")
+            end = offset + size
+            bounds = [(0, dim) for dim in shapes[name]]
+            if weight["axis"] is not None:
+                bounds[weight["axis"]] = weight["low"], weight["high"]
+            if "columns" in weight:
+                bounds[1] = tuple(weight["columns"])
+            by_name[name].append(Shard(core, offset, tuple(bounds), nbytes=size))
+
+    if by_name.keys() != shapes.keys():
+        raise VerificationError(f"Missing Qwen weights {shapes.keys() - by_name.keys()}")
+    slices = {}
+    for name, parts in by_name.items():
+        owners = _replica_cores(name, head_owned_qkv)
+        layout = DistTensor(name, shapes[name], "bf16").bind(parts, replicas=len(owners) or 1)
+        for core in owners:
+            if layout.require(core).offset != _norm_offset(name, plans[core][0]):
+                raise VerificationError(f"{name} offset disagrees with consumer on Core {core}")
+        for piece in layout.shards:
+            if not owners:
+                expected = _matrix_consumer(name, piece, plans[piece.core][0], head_owned_qkv)
+                if (piece.offset, piece.bounds) != expected:
+                    raise VerificationError(f"{name} does not match consumer on Core {piece.core}")
+            slices[piece.core, piece.offset] = tuple(slice(lo, hi) for lo, hi in piece.bounds)
+    return slices
+
+
 def upload_weights(worker, windows, model, initial_layer=0, *, head_owned_qkv=False):
     if ct.sizeof(Metadata) > METADATA_BYTES:
         raise ValueError("Qwen weight index exceeds its SRAM reservation")
     checkpoint = json.loads((model / "model.safetensors.index.json").read_text())["weight_map"]
     bases = [window.base for window in windows]
     layout, metadata = [], []
+    for core, window in enumerate(windows):
+        if SCRATCH_OFFSET + SCRATCH_BYTES > window.nbytes:
+            raise ValueError(f"scratch exceeds Core {core} application capacity")
     with ExitStack() as stack:
         sources = {
             name: stack.enter_context(safe_open(str(model / name), framework="pt")) for name in set(checkpoint.values())
         }
-        for core, window in enumerate(windows):
-            local, shards, end = core_layout(
-                core, checkpoint, sources, bases, head_owned_qkv=head_owned_qkv, initial_layer=initial_layer
-            )
-            if SCRATCH_OFFSET + SCRATCH_BYTES > window.nbytes:
-                raise ValueError(f"scratch exceeds Core {core} application capacity")
+        # The vocabulary projection reads the embedding shards directly.
+        shapes = {
+            name: tuple(sources[file].get_slice(name).get_shape())
+            for name, file in checkpoint.items()
+            if name != "lm_head.weight"
+        }
+        plans = [
+            core_layout(core, checkpoint, sources, bases, head_owned_qkv=head_owned_qkv, initial_layer=initial_layer)
+            for core in range(len(windows))
+        ]
+        slices = checked_weight_slices(shapes, plans, head_owned_qkv=head_owned_qkv)
+        for core, (local, shards, end) in enumerate(plans):
+            window = windows[core]
             # Each core receives one packed image containing its row-major weight shards.
-            local.initial_layer = initial_layer
             image = torch.zeros(end, dtype=torch.uint8)
             image[: ct.sizeof(local)] = torch.frombuffer(bytearray(local), dtype=torch.uint8)
             for shard in shards:
                 data = sources[checkpoint[shard["name"]]].get_slice(shard["name"])
-                axis, lo, hi = shard["axis"], shard["low"], shard["high"]
-                if "columns" in shard:
-                    first, end_col = shard["columns"]
-                    t = data[lo:hi, first:end_col]
-                else:
-                    t = data[:] if axis is None else (data[lo:hi] if axis == 0 else data[:, lo:hi])
+                t = data[slices[core, shard["offset"]]]
                 image.narrow(0, shard["offset"], shard["bytes"]).copy_(t.contiguous().view(torch.uint8).flatten())
             worker.copy_to(window, image)
             layout.append(

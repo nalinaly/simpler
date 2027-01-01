@@ -25,12 +25,15 @@ constexpr unsigned MAX_FFN = 192;
 constexpr unsigned INTERMEDIATE = 6144;
 constexpr unsigned MAX_VOCAB = 4224;
 constexpr unsigned SYNC_READY_OFFSET = 0;
-constexpr unsigned SYNC_ROLES = 29;
-constexpr unsigned SYNC_BYTES = SYNC_READY_OFFSET + LAYERS * SYNC_ROLES * CORES * PES * sizeof(uint32_t);
+// Per-destination lengths use a separate range from each sender's source records.
+constexpr unsigned READY_WORDS = CORES * (64 + 2 * PES);
+constexpr unsigned WIRE_WORDS_PER_CORE = 48;
+constexpr unsigned SYNC_BYTES = SYNC_READY_OFFSET + (READY_WORDS + CORES * WIRE_WORDS_PER_CORE) * sizeof(uint32_t);
 constexpr unsigned METADATA_BYTES = 8192;
 constexpr uint64_t SCRATCH_OFFSET = 96ULL << 20;
 constexpr unsigned QKV_CORES = 32;
 constexpr unsigned KV_HEADS = QKV_CORES / PES;
+constexpr unsigned EMBED_RECORDS = PES + 1;
 constexpr unsigned OUTPUT_ROWS_PER_PE = 32;
 constexpr unsigned OUTPUT_ROWS_PER_CORE = PES * OUTPUT_ROWS_PER_PE;
 constexpr unsigned OUTPUT_RANK_STRIDE = QKV_CORES / (HIDDEN / OUTPUT_ROWS_PER_CORE);
@@ -41,32 +44,6 @@ constexpr unsigned HIDDEN_ARCHIVE_RANK = 5;
 constexpr unsigned RESIDUAL_LANE_ROWS = HIDDEN / PES;
 constexpr unsigned PROJECTION_CORES_PER_LANE = HIDDEN / PES / OUTPUT_ROWS_PER_CORE;
 constexpr unsigned FFN_COLLECTOR_WIDTH = CORES / PES;
-constexpr unsigned FFN_PACKETS_PER_COLLECTOR = (FFN_COLLECTOR_WIDTH + 1) / 2;
-constexpr unsigned EMBEDDING_LANE_READY = 0;
-constexpr unsigned ATTENTION_EXPONENTS_READY = 2;
-constexpr unsigned QKV_INPUT_READY = 3;
-constexpr unsigned FFN_NORM_READY = 4;
-constexpr unsigned QKV_PROJECTION_READY = 6;
-constexpr unsigned OUTPUT_CONTEXT_READY = 10;
-constexpr unsigned FFN_SHARD_READY = 11;
-constexpr unsigned FFN_INPUT_READY = 12;
-constexpr unsigned ATTENTION_OUTPUT_READY = 13;
-constexpr unsigned FFN_COLLECTOR_READY = 14;
-constexpr unsigned OUTPUT_PACKET_READY = 15;
-constexpr unsigned HIDDEN_LANE_READY = 16;
-constexpr unsigned QKV_HEAD_READY = 17;
-constexpr unsigned CONTEXT_HEAD_READY = 18;
-constexpr unsigned VOCAB_PE_DONE = 19;
-constexpr unsigned VOCAB_CORE_DONE = 20;
-constexpr unsigned FFN_RANGE_READY = 21;
-constexpr unsigned DOWN_CARRY_READY = 22;
-constexpr unsigned HIDDEN_RMS_READY = 23;
-constexpr unsigned ATTENTION_RMS_READY = 24;
-constexpr unsigned OUTPUT_CARRY_READY = 25;
-constexpr unsigned QKV_CARRY_READY = 26;
-constexpr unsigned GATE_PART_DONE = 27;
-constexpr unsigned GATE_CARRY_READY = 28;
-constexpr unsigned DOWN_LOCAL_READY_SLOT = 1;
 constexpr unsigned PROJECTION_ROUND_STEP = 296;
 constexpr unsigned GATE_COLUMN_SPLIT = 3 * PROJECTION_ROUND_STEP;
 constexpr unsigned GATE_PAIR_ROWS = 2 * MAX_FFN;
@@ -85,16 +62,16 @@ static_assert(VOCAB_SIZE < (1u << CANDIDATE_ID_BITS) - 1);
 
 constexpr unsigned OUTPUT_CONTEXT_RANKS[] = {0, 2, 4, 6, 8, 10, 12, 16, 14, 24, 20, 22, 25, 27, 28, 30};
 
-inline unsigned output_rank(unsigned column_group, unsigned lane, bool partitioned_qkv) {
-    const unsigned index = column_group * PES + lane;
-    return partitioned_qkv ? OUTPUT_CONTEXT_RANKS[index] : index * OUTPUT_RANK_STRIDE;
-}
-inline bool owns_down_rows(unsigned rank) { return rank < QKV_CORES && rank % OUTPUT_RANK_STRIDE == 1; }
+constexpr unsigned EMBED_CUTS[EMBED_RECORDS + 1] = {
+    0, RESIDUAL_LANE_ROWS, QKV_COLUMN_SPLIT, 2 * RESIDUAL_LANE_ROWS, 3 * RESIDUAL_LANE_ROWS, HIDDEN
+};
 
 enum Phase : uint32_t { EMBED, QKV, ATTENTION, O_FFN_DOWN, VOCAB, LOCAL_BEST, GREEDY, PHASE_COUNT };
 constexpr unsigned OUTPUT_PROJECTION = 1000;
 constexpr unsigned GATE_UP = 1001;
 constexpr unsigned DOWN = 1002;
+constexpr unsigned HIDDEN_GATHER = 1003, RESIDUAL_GATHER = 1004, CONTEXT_GATHER = 1005, FFN_GATHER = 1006,
+                   VOCAB_GATHER = 1007;
 constexpr unsigned MAX_DOWN_CHUNKS = 5;
 constexpr unsigned QKV_CHUNKS = (HIDDEN + PROJECTION_ROUND_STEP - 1) / PROJECTION_ROUND_STEP;
 
@@ -158,6 +135,11 @@ struct alignas(64) Scratch {
     uint8_t ffn_spill[LAYERS][FFN_SPILL_BYTES];
     uint8_t output_tail_packet[(RESIDUAL_LANE_ROWS / 2 + OUTPUT_TAIL_ROWS) * sizeof(BF16)];
     float score_max[PES][2];
+    float rms_values[LAYERS][2][PES];
+    // Reused after all QKV inputs retire. Keep each layer's BF16 readback intact.
+    BF16 hidden_wire[HIDDEN];
+    // One byte counter per delivery, plus two independent QKV carries per PE.
+    uint32_t arrivals[64 + 2 * PES];
 };
 static_assert(std::is_standard_layout_v<Scratch>);
 static_assert(SCRATCH_OFFSET + sizeof(Scratch) < (100ULL << 20) - (256ULL << 10));
