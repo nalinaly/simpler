@@ -239,7 +239,7 @@ void gm_grant(void *wrap, void **) {
     const auto domain = static_cast<uint32_t>(arg(wrap, 1));
     const auto bytes = arg(wrap, 3), token = arg(wrap, 5);
     if (!token) fail("GM grant requires a mapping identity");
-    register_window({arg(wrap, 0), arg(wrap, 2), bytes, -1, bytes, 0, domain != session->home_domain, false, token});
+    register_window({arg(wrap, 0), arg(wrap, 2), bytes, -1, bytes, 0, domain != session->home_domain, token});
     emit(
         ",\"gm_domain_id\":%u,\"backing_offset\":%llu,\"mapping_id\":%llu,"
         "\"source_byte_origin\":%llu,\"source_capacity\":%llu,\"read_only\":1,\"monotonic_ns\":%llu}\n",

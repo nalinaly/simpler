@@ -224,8 +224,11 @@ class KernelCompiler:
             return []
         return [f"-fsanitize={self._sanitizers}", "-fno-omit-frame-pointer", "-O1"]
 
+    def _capture_wse_activity(self) -> bool:
+        return self.platform == "wsesim" and bool(os.environ.get("SIMPLER_WSE_ACTIVITY_DIR"))
+
     def _capture_wse_tiles(self) -> bool:
-        return (
+        return self._capture_wse_activity() or (
             self.platform == "wsesim"
             and bool(os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID"))
             and os.environ.get("SIMPLER_WSE_CAPTURE_MEMORY") != "0"
@@ -278,6 +281,7 @@ class KernelCompiler:
             *link_flags,
             *target_flags,
             *read_checks,
+            *(["-DWSE_CAPTURE_ACTIVITY"] if self._capture_wse_activity() else []),
             *(["-include", "wse_tile_probe.h"] if self._capture_wse_tiles() else []),
             "-include",
             "pto/cpu/target_config.hpp",
@@ -562,7 +566,7 @@ class KernelCompiler:
             include = self._tile_probe_include()
             wse_headers["wse_tile_probe"] = [
                 hashlib.sha256((include / name).read_bytes()).hexdigest()
-                for name in ("wse_tile_probe.h", "pto/cpu/linx/memory.hpp")
+                for name in ("wse_tile_probe.h", "pto/cpu/linx/memory.hpp", "wse_activity.h")
             ]
         return {
             **wse_headers,

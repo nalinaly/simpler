@@ -22,10 +22,19 @@ using linx_cpu::NoOperand;
 
 // The collector consumes the descriptor or spans synchronously at entry.
 struct Scope {
+#ifdef WSE_CAPTURE_ACTIVITY
+    wse::activity::Span activity;
+#endif
     Scope(const char *op, const WseTileSpan *spans = nullptr, uint64_t count = 0) {
         wse_pto_begin(op, spans, count, nullptr);
     }
-    Scope(const char *op, const WseTileLayout &layout) { wse_pto_begin(op, nullptr, 0, &layout); }
+    Scope(const char *op, const WseTileLayout &layout) {
+        wse_pto_begin(op, nullptr, 0, &layout);
+#ifdef WSE_CAPTURE_ACTIVITY
+        if (std::string_view(op) == "TSTORE")
+            activity.store(layout.address, layout.rows * layout.columns * layout.element_bits / 8);
+#endif
+    }
     Scope(const Scope &) = delete;
     ~Scope() { wse_pto_end(); }
 };

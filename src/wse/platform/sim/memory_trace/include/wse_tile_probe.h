@@ -10,6 +10,12 @@
  */
 #pragma once
 #include <cstdint>
+#ifdef WSE_CAPTURE_ACTIVITY
+#include "wse_activity.h"
+#define WSE_ARITHMETIC_SPAN(name) wse::activity::Span activity(#name)
+#else
+#define WSE_ARITHMETIC_SPAN(name)
+#endif
 
 // Active indexed lanes may repeat an address. A null layout and zero lanes
 // denote an empty transfer. UINT64_MAX requests CPU observation.
@@ -107,6 +113,7 @@ struct Body {
     template <auto... Attr, class... T>                    \
     void name(T &&...args) {                               \
         Body body(args...);                                \
+        WSE_ARITHMETIC_SPAN(name);                         \
         linx_cpu::name<Attr...>(std::forward<T>(args)...); \
     }
 
@@ -206,6 +213,7 @@ WSE_TILE_COMPUTE(sharedExtract)
 WSE_TILE_COMPUTE(moveShared)
 }  // namespace wse_traced_memory
 #undef WSE_TILE_COMPUTE
+#undef WSE_ARITHMETIC_SPAN
 PTO_CPU_TARGET_NAMESPACE_END
 }  // namespace pto
 #endif

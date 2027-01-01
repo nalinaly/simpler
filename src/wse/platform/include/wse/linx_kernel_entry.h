@@ -38,7 +38,13 @@ void invoke_linx_kernel(int64_t *args) {
         ~RestorePe() { pto::linx_cpu::peIndex = previous; }
     } restore{pto::linx_cpu::peIndex};
     if (ctx->pe >= 0) pto::linx_cpu::peIndex = static_cast<unsigned>(ctx->pe);
+#ifdef WSE_CAPTURE_ACTIVITY
+    wse::activity::Capture capture(*ctx);
+#endif
     bound_linx_kernel()(args);
+#ifdef WSE_CAPTURE_ACTIVITY
+    capture.flush();
+#endif
     wse::check_sram_reads();
 }
 }  // namespace
