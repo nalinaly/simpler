@@ -10,15 +10,16 @@
 """Pre-upload checks on distributed Qwen checkpoint layouts."""
 
 import subprocess
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from simpler.wse.distensor import VerificationError
 
-from examples.wse.host_build_graph.qwen3_1_7b_decode import run
+from examples.wse.host_build_graph.qwen3_1_7b_decode import capacity_audit, run
 from examples.wse.host_build_graph.qwen3_1_7b_decode.deployment import CORES, LAYERS, checked_weight_slices, core_layout
-from examples.wse.host_build_graph.qwen3_1_7b_decode.split import Decode, Explicit, address
+from examples.wse.host_build_graph.qwen3_1_7b_decode.split import Decode, Explicit, address, carry_groups
 from simpler_setup.kernel_compiler import KernelCompiler
 
 EMBED = "model.embed_tokens.weight"
@@ -152,7 +153,10 @@ def test_physical_routes_are_source_pushes_with_unique_local_slots(policy):
     graph = Decode(meta, policy).build(meta[-1].vocab_first)
     tasks, blocks, packets = graph.lower()
     assert [task["task_id"] for task in graph.schedule] == list(range(len(tasks)))
-    assert sum(row.get("transport") == "tensor" for row in graph.schedule) == (338 if policy == "task" else 0)
+    assert (
+        sum(row.get("transport") == "tensor" for row in graph.schedule)
+        == {"task": 338, "distensor": 142, "incore": 0}[policy]
+    )
     for _, _, first, count, *_ in tasks:
         sends, receives = [], []
         for core, _, start, ns, nw, successor, *link in blocks[first : first + count]:
@@ -166,12 +170,12 @@ def test_physical_routes_are_source_pushes_with_unique_local_slots(policy):
         assert sorted(sends) == sorted(receives)
 
 
-def test_generated_deliveries_fuse_after_layout_verification(monkeypatch):
+def test_generated_deliveries_materialize_after_layout_verification(monkeypatch):
     _, plans = _plans()
     meta = [m for m, *_ in plans]
     token = meta[-1].vocab_first
     baseline = Decode(meta, "incore").build(token)
-    expected_tasks, expected_blocks, expected_packets = baseline.lower()
+    _, _, expected_packets = baseline.lower()
 
     def reject_explicit(*args):
         pytest.fail("DistTensor must obtain routes and projection order from the declared layout")
@@ -183,21 +187,67 @@ def test_generated_deliveries_fuse_after_layout_verification(monkeypatch):
         logical = graph.plan.copy()
         tasks, blocks, packets = graph.lower()
         assert graph.plan == logical
-        if lowering == "split":
-            assert graph.embedding_dep == "ddf"
-            assert len(tasks) == len(logical) == 370
-            assert all("delivery" not in row for row in graph.schedule)
+        # The current K and V move directly to the attention owner in addition
+        # to the InCore decoder's existing logical packet set.
+        extra = Counter(packets) - Counter(expected_packets)
+        assert not (Counter(expected_packets) - Counter(packets))
+        assert sum(extra.values()) == 2 * LAYERS * 8
+        assert all(p[1] == p[2] == address("prepared") + 512 and p[3] == 512 for p in extra)
+        for _, _, first, count, _, op in tasks:
+            if op == "ddf::Operation::Reduce":
+                group = blocks[first : first + count]
+                assert len({bool(b[5]) for b in group}) == 1
+                assert not {b[0] for b in group} & {b[5] - 1 for b in group}
+        deliveries = [row for row in graph.schedule if row.get("transport") == "tensor"]
+        assert len(deliveries) == 142
+        assert all(row["operation"] in ("Copy", "Gather", "AllGather") for row in deliveries)
+        assert all("delivery" not in row for row in graph.schedule)
+        assert graph.embedding_dep == ("ddf" if lowering == "split" else "data-driven")
+        assert graph.schedule[1]["name"] == "HIDDEN_GATHER"
+        assert (len(logical), len(tasks)) == ((286, 538) if lowering == "fused" else (398, 650))
+
+
+def test_carry_waves_validate_placement_and_order():
+    assert carry_groups([0, 1, 2, 3], {3: (1,), 0: (2,)}) == [[2], [3], [0], [1]]
+    for links in ({0: (2,), 1: (1,)}, {1: (3,)}, {1: (1,), 0: (1,)}):
+        with pytest.raises(ValueError):
+            carry_groups([0, 1], links)
+
+
+def test_stream_products_precede_local_folds_and_only_folds_wait_for_carries():
+    _, plans = _plans()
+    meta = [m for m, *_ in plans]
+    graph = Decode(meta, "distensor").build(meta[0].vocab_first)
+    tasks, blocks, _ = graph.lower()
+    calendar = {"cores": [[] for _ in range(CORES)]}
+    pending = {}
+    for stage, (_, _, first, count, _, _) in zip(graph.schedule, tasks, strict=True):
+        if stage.get("part") not in ("partial", "reduce"):
             continue
-        assert graph.embedding_dep == "data-driven"
-        assert len(logical) == 258 and len(tasks) == 144
-        assert sum("delivery" in row for row in graph.schedule) == 114
-        assert packets == expected_packets and blocks == expected_blocks
-        if lowering == "stream":
-            assert tasks == expected_tasks
-        for row in graph.schedule:
-            if row["name"] == "DOWN" and row["layer"] < LAYERS - 1:
-                assert row["delivery"] == "HIDDEN_GATHER"
-                assert row["delivery_layer"] == row["layer"] + 1
+        for core, _, _, _, _, successor, *_ in blocks[first : first + count]:
+            row = {"task": stage["task_id"], "tensor_waits": pending.pop(core, [])}
+            calendar["cores"][core].append(row)
+            if successor:
+                pending[successor - 1] = [{"task": row["task"]}]
+    assert not pending
+    assert capacity_audit.check_ordered_reductions(graph.schedule, calendar, range(LAYERS)) == {
+        "products": 2800,
+        "folds": 2800,
+        "carry_waits": 1568,
+    }
+    lane = next(rows for rows in calendar["cores"] if rows[1]["tensor_waits"])
+    lane[0]["tensor_waits"] = lane[1]["tensor_waits"]
+    with pytest.raises(ValueError, match="Product waits"):
+        capacity_audit.check_ordered_reductions(graph.schedule, calendar, range(LAYERS))
+
+
+def test_replica_placement_prefers_local_bytes_and_rotates_ties():
+    graph = Decode([], "distensor")
+    # Receiver 9 has the largest local slice. Equally remote peers
+    # switch order when the layer's first rank moves from Core 0 to 5.
+    incoming = {1: [(9, 0, 0, 64)], 5: [(9, 0, 0, 64)], 9: [(9, 0, 0, 64)]}
+    assert graph._groups(0, {}, incoming, {}, {}) == [[9, 1, 5]]
+    assert graph._groups(1, {}, incoming, {}, {}) == [[9, 5, 1]]
 
 
 def test_debug_snapshot_stage_owns_its_input_and_final_gather():
@@ -250,6 +300,8 @@ def test_ordered_projection_allows_concurrent_local_products():
         # across layers does not imply the two versions are interchangeable.
         result = []
         for info, (layer, _, first, count, *_) in zip(graph.plan, graph.tasks, strict=True):
+            if omit_residuals and info["name"] == "KV_APPEND":
+                continue
             if omit_residuals and info["name"] in ("HIDDEN_GATHER", "RESIDUAL_GATHER", "VOCAB_GATHER"):
                 continue
             for c, key, _, _, start, n_moves in graph.blocks[first : first + count]:
@@ -264,25 +316,28 @@ def test_ordered_projection_allows_concurrent_local_products():
     expected_routes = routes(graphs[0])
     assert routes(graphs[0], omit_residuals=True) == routes(baseline, omit_residuals=True)
     for graph in graphs:
-        assert len(graph.tasks) == (370 if graph.lowering == "split" else 258)
+        assert len(graph.tasks) == (286 if graph.lowering == "fused" else 398)
         assert routes(graph) == expected_routes
         assert (
             0 < graph.logical_cross_core_bytes == graphs[0].logical_cross_core_bytes < baseline.logical_cross_core_bytes
         )
         for layer in range(LAYERS):
-            sequence = [t for t in graph.plan if t["name"] == "DOWN" and t["layer"] == layer]
-            expected = ["partial", "reduce"] if graph.lowering == "split" else [graph.lowering]
-            assert [t["part"] for t in sequence] == expected
-            _, _, start, count, *_ = graph.tasks[sequence[0]["task_id"]]
-            assert count == 16
-            rows = graph.blocks[start : start + count]
-            assert len({b[0] for b in rows}) == 16
-            assert all(max(graph.inputs[i : i + n]) < rows[0][1] for _, _, i, n, _, _ in rows)
-            if graph.lowering == "split":
-                _, _, begin, count, *_ = graph.tasks[sequence[1]["task_id"]]
-                assert [graph.inputs[b[2] : b[2] + b[3]] for b in graph.blocks[begin : begin + count]] == [
-                    [b[1]] for b in rows
-                ]
+            for name, ranks in (("QKV", 32), ("OUTPUT_PROJECTION", 16), ("GATE_UP", 36), ("DOWN", 16)):
+                sequence = [t for t in graph.plan if t["name"] == name and t["layer"] == layer]
+                expected = ["fused"] if graph.lowering == "fused" else ["partial", "reduce"]
+                assert [t["part"] for t in sequence] == expected
+                _, _, start, count, *_ = graph.tasks[sequence[0]["task_id"]]
+                rows = graph.blocks[start : start + count]
+                assert len({b[0] for b in rows}) == count == ranks
+                assert all(max(graph.inputs[i : i + n]) < rows[0][1] for _, _, i, n, _, _ in rows)
+                if graph.lowering != "fused":
+                    assert all(key not in graph.links for _, key, *_ in rows)
+                    _, _, begin, count, *_ = graph.tasks[sequence[1]["task_id"]]
+                    assert count == ranks
+                    for product, fold in zip(rows, graph.blocks[begin : begin + count], strict=True):
+                        core, key, index, arity, *_ = fold
+                        assert core == product[0] and key in graph.links
+                        assert graph.inputs[index : index + arity] == [product[1]]
 
 
 def test_projection_views_cover_local_k_residual_and_rms_once():

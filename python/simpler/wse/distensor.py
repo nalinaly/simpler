@@ -474,8 +474,9 @@ class OrderedPartial:
     def reduce(self, *, order, output: Layout, accumulation: str, lowering: str) -> OrderedPlan:
         """Bind each ordered rank list to a single destination shard.
 
-        Split emits separate local and reduction tasks. Fused and stream
-        use one task, with whole-Block and per-PE readiness respectively.
+        Split and stream expose independent local products. The stream
+        reduction can publish each PE's carry as soon as it is ready.
+        Fused keeps both operations in a single task.
         """
         if accumulation != "bf16" or output.tensor != self.tensor or output.replicas != 1:
             raise VerificationError("expected a matching BF16 shard output")
@@ -500,4 +501,5 @@ class OrderedPartial:
                 raise VerificationError("ordered result must remain on the final owner")
         if parts or pending:
             raise VerificationError("incomplete ordered reduction")
-        return OrderedPlan(output, ("compute", "reduce") if lowering == "split" else (lowering,), tuple(moves))
+        steps = {"split": ("compute", "reduce"), "stream": ("compute", "stream"), "fused": ("fused",)}
+        return OrderedPlan(output, steps[lowering], tuple(moves))

@@ -99,12 +99,15 @@ def build(output, *, pools, graph):
 
     graph.write(output / "routes.h")
     includes = [*includes, str(output.resolve())]
-    # Optional activation and carry inputs precede the scalar payload. A missing
-    # input occupies a null scalar slot, never an artificial Tensor dependency.
-    kernels = [("phase.cpp", [D.INOUT] + [D.IN] * count + [D.SCALAR] * (12 - count)) for count in range(3)] + [
+    # Scratch, up to two inputs and an optional carry output occupy four
+    # slots. Null scalars pad the argument list up to the offset table.
+    kernels = [("phase.cpp", [D.INOUT] + [D.IN] * count + [D.SCALAR] * (14 - count)) for count in range(3)] + [
         ("copy.cpp", [D.IN, D.OUT]),
         ("embedding.cpp", [D.IN, D.OUT, D.SCALAR, D.SCALAR]),
     ]
+    kernels.extend(
+        ("phase.cpp", [D.INOUT] + [D.IN] * count + [D.OUT] + [D.SCALAR] * (13 - count)) for count in range(3)
+    )
     children, images = [], {}
     for index, (source, signature) in enumerate(kernels):
         if source not in images:
@@ -267,6 +270,29 @@ def restore_layer(worker, windows, global_mem, first, state, previous_hidden, to
             worker.copy_to(window + SCRATCH_OFFSET + Scratch.hidden.offset, previous_hidden)
 
 
+def physical_phases(plan, bindings):
+    """Expand layout conversions to the actual registered gather and relay Tasks."""
+    phases = []
+    for stage in plan:
+        start = len(phases)
+        if stage.get("transport") == "tensor":
+            while len(phases) < len(bindings):
+                # Copies bind two equal dense views. Compute starts with its local Scratch.
+                first = bindings[len(phases)]["blocks"][0]["views"]
+                if len(first) != 2 or first[0]["bytes"] != first[1]["bytes"]:
+                    break
+                phases.append(
+                    dict(stage, logical_task=stage.get("logical_task", stage["task_id"]), task_id=len(phases))
+                )
+        else:
+            phases.append(dict(stage, logical_task=stage.get("logical_task", stage["task_id"]), task_id=start))
+        if len(phases) == start:
+            raise RuntimeError(f"Missing communication stage {stage['name']}")
+    if len(phases) != len(bindings):
+        raise RuntimeError("Missing Qwen phase for scheduled Blocks")
+    return phases
+
+
 def launch_calendar(worker, handle, windows, global_mem, plan, token_at_position, level, target):
     token, position = token_at_position
     args = TaskArgs()
@@ -275,6 +301,12 @@ def launch_calendar(worker, handle, windows, global_mem, plan, token_at_position
         args.add_tensor(span, TensorArgType.INOUT)
     for scalar in (global_mem.base, token, position, *(w.base for w in windows)):
         args.add_scalar(scalar)
+    config = CallConfig()
+    config.output_prefix = str(target)
+    config.enable_chip_swimlane = level
+    worker.run(handle, args, config)
+    if (target / "calendar.json").exists() and any(row.get("transport") == "tensor" for row in plan):
+        plan = physical_phases(plan, json.loads((target / "calendar.json").read_bytes())["bindings"])
     write_json(target / "phase_names.json", plan)
     if level:
         task_names = {}
@@ -290,10 +322,6 @@ def launch_calendar(worker, handle, windows, global_mem, plan, token_at_position
                 name = f"{name} · K group {task['column_group']}"
             task_names[str(task["task_id"])] = name
         write_json(target / "name_map_qwen.json", {"level": 2, "task_id_to_name": task_names})
-    config = CallConfig()
-    config.output_prefix = str(target)
-    config.enable_chip_swimlane = level
-    worker.run(handle, args, config)
 
 
 def collect_logits(worker, root, windows, meta):
@@ -364,7 +392,9 @@ def run(options):
     layers = list(range(LAYERS)) if options.layer is None else [options.layer]
     if options.stages is not None and options.layer is None:
         raise ValueError("--stages requires --layer")
-    policy = options.communication or ("incore" if options.layer is None else "task")
+    policy = options.communication or (
+        "task" if options.layer is not None else "incore" if options.embedding_dep else "distensor"
+    )
     worker = Worker(WorkerSpec(2, device_id=options.device), runtime="host_build_graph", platform="wsesim")
     worker.init()
     try:
@@ -496,7 +526,7 @@ def run(options):
         write_json(out / "layout.json", geometry)
         save_file(actual, str(out / "actual.safetensors"))
         packed = graph.packed
-        split_format = "lossless_bf16" if packed else "raw_bf16"
+        split_format = "lossless_bf16" if graph.incore else "raw_bf16"
         write_json(
             out / "manifest.json",
             {
@@ -510,7 +540,7 @@ def run(options):
                 "ffn_stream": False,
                 "down_column_groups": len(layers) > 1,
                 "down_chunk_schedule": len(layers) > 1,
-                "packed_down_carry": packed,
+                "packed_down_carry": graph.incore,
                 "ffn_collectors": [list(meta[0].ffn_collectors[layer]) for layer in layers] if len(layers) > 1 else [],
                 "down_column_cuts": [list(cuts) for cuts in meta[0].down_cuts] if len(layers) > 1 else [],
                 "down_group_cores": [
@@ -519,8 +549,8 @@ def run(options):
                 ]
                 if len(layers) > 1
                 else [],
-                "packed_residual": packed,
-                "residual_exponent_prefix": packed,
+                "packed_residual": graph.incore,
+                "residual_exponent_prefix": graph.incore,
                 "residual_last_writer": False,
                 "shared_hidden_rms": False,
                 "shared_attention_rms": False,
@@ -529,10 +559,10 @@ def run(options):
                 "attention_early_value_prefetch": len(layers) > 1,
                 "kv_page_rows": KV_PAGE_ROWS,
                 "attention_rms_last_publisher": False,
-                "gate_up_early_compute": False,
+                "gate_up_early_compute": graph.generated and graph.lowering != "fused",
                 "gate_columns": [list(meta[0].gate_partners[layer]) for layer in layers] if len(layers) > 1 else [],
                 "gate_column_split": GATE_COLUMN_SPLIT if len(layers) > 1 else 0,
-                "packed_gate_carry": packed,
+                "packed_gate_carry": graph.incore,
                 "ffn_coalesced_upload": False,
                 "direct_ffn_spill": False,
                 "ffn_local_edges": False,
@@ -600,17 +630,17 @@ def main():
     parser.add_argument(
         "--embedding-dep",
         choices=EMBEDDING_MODES,
-        help="Use in-kernel DMA with per-Block arrivals (default), task completion (auto), or a DDF delivery task",
+        help="Diagnose embedding TSTORE with per-Block arrivals, Task completion (auto), or a DDF transfer",
     )
     parser.add_argument(
         "--communication",
         choices=SPLIT,
-        help="Full decoder with fused kernels, explicit HBG communications or layout-generated communications",
+        help="Choose InCore, explicit Tasks or layout-generated communications (default)",
     )
     parser.add_argument(
         "--lowering",
         choices=("fused", "split", "stream"),
-        help="DistTensor projection lowering: fused, split or per-PE stream (default)",
+        help="Use separate products and streamed reductions (default), staged split, or fused projections",
     )
     parser.add_argument(
         "--repeat", type=int, default=1, help="Run this full decode repeatedly on one Worker and check bitwise equality"

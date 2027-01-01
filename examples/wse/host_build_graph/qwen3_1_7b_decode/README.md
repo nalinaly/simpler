@@ -7,84 +7,82 @@ reads back the layer residuals, KV appends, logits and selected token.
 
 ## Choose a programming interface
 
-Each mode runs one 28-layer graph. The table counts ordinary HBG kernel
-invocations and the corresponding calendar rows for the two supplied inputs.
-The row count depends on the embedding owner. These counts describe work
-partitioning. Hardware execution time requires separate measurement.
+The default full decoder uses DistTensor Stream. All modes submit one
+host-built graph. The number of physical Tasks depends on the input
+placement. Inspect `phase_names.json` to map each physical Task back to
+a logical stage.
 
-| Options | Projection and transfer policy | HBG tasks | Core rows |
-| ------- | ------------------------------ | --------: | --------: |
-| `--communication incore` (default) | Explicit ordered carries and the following gather in the producer kernel | 144 | 4,406 |
-| `--communication task` | Explicit BF16 transfers between compute tasks | 706 | 16,174 |
-| `--communication distensor --lowering split` | Local FP32 products and ordered reduction in separate tasks | 370 | 8,873 |
-| `--communication distensor --lowering fused` | One invocation per projection, with a local PE rendezvous before sending each carry | 144 | 4,406 |
-| `--communication distensor --lowering stream` (DistTensor default) | Each PE can send a completed fragment immediately | 144 | 4,406 |
+| Options | Projection and transfer policy |
+| ------- | ------------------------------ |
+| `--communication incore` | Explicit ordered carries and the next gather in the producer Kernel |
+| `--communication task` | Explicit BF16 transfers between compute Tasks |
+| `--communication distensor --lowering split` | Independent FP32 product and ordered reduction Tasks, with a local store before delivery |
+| `--communication distensor --lowering fused` | Fuse each projection and its reduction, synchronize PEs before publishing the carry |
+| `--communication distensor --lowering stream` | Independent FP32 product and ordered reduction Tasks, with direct publication from each PE's Tile |
 
-The [decoder](split.py) describes the four projections, including one ordered
-K chain per output stripe. InCore and Task specify the routes directly.
-DistTensor binds the source layout and the receiver views, verifies the
-ordered partial reduction, and lowers the declared layout changes. Each
-fold adds FP32 chunk sums to the incoming BF16 carry in projection order
-and rounds to BF16 at the original boundaries. A change in reduction order
-can change the numerical result.
+[Deployment](deployment.py) checks the checkpoint shard coverage, normalization
+replicas and projection slices. The [decoder](split.py) verifies the ordered
+partial reductions before lowering. Each fold adds FP32 chunk sums to the
+incoming BF16 carry in projection order and rounds at the original boundaries.
 
-For Stream and Fused, DistTensor first constructs and verifies all 258
-logical steps. Physical lowering then places 114 deliveries in their
-producer invocations. This includes the hidden gather from the last Down
-projection of one layer to QKV in the next. The physical plan records
-`delivery` and `delivery_layer` in `phase_names.json`. Split retains
-independent gathers and adds 112 standalone reduction steps. Both optimized
-policies use exactly the same source and destination packet ranges as
-the explicit InCore schedule.
+### Independent ordered reductions
 
-[Deployment](deployment.py) checks the checkpoint shard coverage, replicated
-normalization weights, local offsets and projection slices before uploading
-weights. [The orchestration](kernels/split.cpp) binds the occupied SRAM windows
-and builds the graph. Its inputs include per-Core scratch views and any
-received activation and carry tensors. [The phase kernel](kernels/phase.cpp)
-calls [the projection and attention routines](kernels/compute.h). Every
-cross-Core DMA starts on the source Core and consumes its ticket before
-the kernel returns.
+Stream and Split both separate matrix work from the ordered fold for
+QKV, output projection, Gate/Up and Down. These are ordinary Tasks in
+one graph. The product Block needs the local activation and weights.
+It fills private FP32 chunks in the existing logits workspace without
+waiting for the preceding rank. The independent reduction runs later on
+the same Core. Only that reduction can wait on the preceding rank's
+BF16 carry. Each PE reads its own rows from the local landing. Stream
+publishes the resulting Tile directly with `tstore_with_notify`. A final
+rank keeps its rows for local postprocessing.
+
+| Projection | Product Blocks per layer | Reduction Blocks per layer | Incoming remote carries |
+| --- | ---: | ---: | ---: |
+| QKV | 32 | 32 | 16 |
+| Output | 16 | 16 | 12 |
+| Gate/Up | 36 | 36 | 16 |
+| Down | 16 | 16 | 12 |
+
+The four singleton Gate/Up ranks have a local reduction with no carry.
+Across 28 layers the capacity audit checks 2,800 products, 2,800 folds
+and 1,568 remote carry waits. In `phase_names.json`, look for
+`part=partial` and `part=reduce` with the same layer and projection.
+The physical schedule groups independent ranks by depth and signature.
+Explicitly selecting Fused or InCore keeps its combined entry point.
 
 ## Data movement and readiness
 
-The graph uses two forms of data arrival.
+[The Host orchestration](kernels/split.cpp) gives
+[the DDF planner](../../../src/wse/docs/ddf.md) the ordered source ranges
+each Core requires. A frame can include disjoint K columns, residuals and
+RMS values. Equal frame requests gather once and share a placement-ordered
+relay tree. For each group of identical requests, the root prefers a
+receiver already holding the most source bytes. Ties use the layer's
+rotating Core order to spread the relay descriptors. The receiver uses the logical packet offsets to unpack the
+dense frame locally. The 142 delivery stages cover embedding, hidden states,
+current KV rows, attention context, FFN inputs, vocabulary input and
+candidates. The Host can produce several ordinary copy Tasks for one stage.
 
-* For a fixed-size remote view, the producer receives a graph-allocated
-  output and calls `wse::dma_with_notify_sync`. A consumer Block binds the
-  corresponding tensor as an input. The scheduler checks the local byte
-  counter for that input. In Task mode all 338 delivery steps are ordinary
-  invocations of [a copy kernel](kernels/copy.cpp) submitted by `ddf::submit`.
-  A destination composed of both remote and local slices uses `AUTO` because
-  a local memory copy does not contribute remote notification bytes.
-* For a variable-length compressed frame the producer calls
-  `wse::dma_copy_sync` with a counter address on the destination Core.
-  [The lossless codec](kernels/wire.h) retains the original BF16 extent if
-  compression would expand the data. The receiving PE waits for a local
-  arrival before reading the new frame length from Kernel Sync SRAM, then
-  waits for that many bytes and decodes its local buffer. The receiver
-  resets its slot after consumption. Carry slots are distinct from gather
-  slots, with two carry slots per PE for paired QKV projections.
+The embedding owner reads its own weight row directly when it participates
+in QKV. Other ranks with the same column mask share one packet. The first
+receiver of each mask publishes to its children. Split also stages the
+packet on the owner before sending.
 
-The second mechanism runs inside ordinary kernels. Calendar completion
-dependencies still order reuse of the fixed scratch views. The model
-therefore has both graph-level tensor readiness and kernel-local waits.
-The `stream` policy changes the handoff between corresponding PEs, while
-the `split` policy keeps local FP32 sums live across kernel invocations.
-The calendar counts alone do not measure compute/communication overlap.
+DistTensor stores the BF16 ranges required by the target layout. Along
+each projection chain, every PE publishes its own BF16 slice into a managed
+carry on the next Core. The Host groups equal-depth Blocks with the same
+argument signature. A receiver can consume its carry after its last byte
+arrives. The current token's K and V rows travel from the projection owner
+to the attention Core. Only the prefix comes from the previous KV cache.
+These transfers use `TSTORE` and the local byte counter. Scratch accesses
+on one Core retire in Calendar order. The capacity audit rejects Task
+completion dependencies and Calendar synchronization words in this mode.
 
-### Embedding to first QKV
-
-InCore and DistTensor derive the required BF16 ranges from each rank's
-projection columns and residual lane. The first packet has a fixed size
-and includes four FP32 RMS contributions. A rank on the embedding owner
-reads the original weight row directly. The remaining ranks subscribe to
-their own landing tensors. InCore and DistTensor Stream and Fused write
-those tensors during embedding. DistTensor Split materializes source
-packets first and submits a separate delivery.
-Subsequent residuals, context and FFN values use compressed frames.
-The explicit Task model transfers full, uncompressed BF16 activations and
-computes RMS on the receiving Core.
+InCore keeps the lossless packet codec and the private arrival counters
+for variable lengths. The explicit Task schedule uses uncompressed BF16
+and computes RMS on the receiver. All three schedules push from the Core
+that owns the source.
 
 Use `--embedding-dep` alone to diagnose the first delivery with the
 InCore decoder.
@@ -115,10 +113,10 @@ Set `output` to a fresh directory. Run both inputs and compare all 28 layers'
 hidden states and KV appends, final normalization, full logits and greedy token.
 The capacity audit checks weight placement, scratch ranges and KV allocation
 against the simulator specification. It checks the graph pools, per-Block
-waits, final counter values and DMA completion records. Inspect
+waits, final counter values and absence of DMA submissions. Inspect
 `phase_names.json` for the logical operation and lowering, `calendar.json`
 for per-Block `tensor_waits` and `sync_waits`, and
-`chip_swimlane_records.json` for physical traffic. Use a fresh output
+`chip_swimlane_records.json` for execution and DMA checks. Use a fresh output
 directory for each run.
 
 To check reuse, append `--communication distensor --lowering stream --repeat 2`
@@ -148,6 +146,29 @@ module=examples.wse.host_build_graph.qwen3_1_7b_decode
 
 ## Inspect memory and PE execution
 
+For arithmetic and remote-write overlap, use a fresh activity directory
+outside the run directory. The runner requires an empty run directory.
+
+```bash
+run="$output/stream-profile"
+tiles="$output/stream-profile-tiles"
+mkdir -p "$tiles"
+SIMPLER_WSE_ACTIVITY_DIR="$tiles" python -m "$module.run" \
+  --model "$model" --reference "$reference" --case primary --repeat 2 \
+  --enable-chip-swimlane 2 --out "$run"
+for dispatch in "$run" "$run/replay-2"; do
+  python -m simpler_setup.tools.wse.activity --tiles "$tiles" \
+    --dispatch "$dispatch" --out "$dispatch"
+done
+```
+
+`activity.json` measures the intersection of the arithmetic and remote
+TSTORE interval unions divided by the remote TSTORE union. It also
+reports per-store weighting and matrix-only coverage. Vector arithmetic
+includes RMS normalization and ordered addition with BF16 conversion.
+Scalar loops, copies, waits, local stores and global KV accesses do not
+count as matrix or vector work. Times come from instrumented CPU simulation.
+
 The runner accepts the same three switches as wsesim scene tests. Each is optional.
 
 | Switch | Records |
@@ -168,13 +189,16 @@ python -m "$module.run" --model "$model" --reference "$reference" --case primary
 
 Open `$run/merged_swimlane.json` in Perfetto and `$run/wse_memory_report.html` in a browser.
 A full 28-layer capture can be large. Use `$run/phase_names.json` to
-select a task before exporting a smaller view. In the default calendar,
-T1 runs layer-zero QKV and T2 runs layer-zero Attention.
+select a task before exporting a smaller view. The following example
+exports the local products and ordered folds of layer-zero QKV.
 
 ```bash
 (
   set -e
-  for task in 1 2; do
+  for task in $(python -c 'import json, sys
+for p in json.load(open(sys.argv[1])):
+    if p["layer"] == 0 and p["name"] == "QKV":
+        print(p["task_id"])' "$run/phase_names.json"); do
     python -m simpler_setup.tools.wse.memory_capture --task "$task" "$run"
     view="${run}-task-${task}"
     python -m simpler_setup.tools.swimlane_converter "$view/chip_swimlane_records.json" \

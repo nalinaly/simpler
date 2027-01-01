@@ -80,6 +80,23 @@ class Distributed:
         return redistribute(source, target)
 
 
+def carry_groups(owners, links):
+    """Group independent Blocks with identical carry input and output signatures."""
+    previous = {link[0] - 1: c for c, link in links.items()}
+    if len(previous) != len(links) or not (previous.keys() | links.keys()) <= set(owners):
+        raise ValueError("invalid Qwen ordered carry placement")
+    groups = defaultdict(list)
+    for core in owners:
+        depth, start = 0, core
+        while start in previous:
+            start = previous[start]
+            depth += 1
+            if depth >= len(owners):
+                raise ValueError("cyclic Qwen carry")
+        groups[depth, core in links].append(core)
+    return [groups[k] for k in sorted(groups)]
+
+
 class Decode:
     def __init__(self, meta, policy, *, lowering=None, embedding_dep=None):
         if policy not in ("incore", "task", "distensor"):
@@ -94,7 +111,7 @@ class Decode:
         self.lowering = (lowering or "stream") if self.generated else None
         # Choose physical fusion only after the frontend has described its
         # dataflow. Split retains a separate embedding transfer and gathers.
-        self.fuse_delivery = self.incore or self.lowering in ("fused", "stream")
+        self.fuse_delivery = self.incore
         self.embedding_dep = embedding_dep or ("ddf" if self.lowering == "split" else "data-driven")
         self.backend = Distributed if self.generated else Explicit
         self.links = {}
@@ -180,6 +197,21 @@ class Decode:
                 return f"wire::{field}+{1 + index}"
         return 0  # RMS partial sums and candidates
 
+    def _groups(self, layer, active, incoming, outgoing, links):
+        owners = active.keys() | incoming.keys() | outgoing.keys()
+        if self.generated and links:
+            return carry_groups(sorted(owners), links)
+        if active or not self.generated:
+            return [sorted(owners)]
+
+        # DDF forms trees in receiver order. Prefer a root that already
+        # owns part of its frame. Rotate ties to spread relay descriptors.
+        def placement(core):
+            local = sum(size for src, _, _, size, *_ in incoming.get(core, ()) if src == core)
+            return -local, (core - root_core(layer)) % CORES
+
+        return [sorted(owners, key=placement)]
+
     def lower(self):
         """Transpose logical receiver views into sends on the source and waits on the owner."""
         tasks, blocks, packets = [], [], []
@@ -219,30 +251,44 @@ class Decode:
                         record = self._record(self.plan[index], dst, target)
                         outgoing[src].append((dst, source, target, size, record, slot))
                         incoming[dst].append((src, source, target, size, record, slot))
-            if self.packed and not layer and phase in (PHASE["EMBED"], PHASE["HIDDEN_GATHER"]):
+            if (
+                self.packed
+                and not layer
+                and (phase == PHASE["EMBED"] or (self.incore and phase == PHASE["HIDDEN_GATHER"]))
+            ):
                 info["transport"] = "embedding"
-            elif not self.packed and not compute and not self.debug:
+            elif not self.fuse_delivery and not compute and not self.debug:
                 info["transport"] = "tensor"
-            info["task_id"] = len(tasks)
-            self.schedule.append(info)
-            owners = sorted(active.keys() | incoming.keys() | outgoing.keys())
-            tasks.append(
-                (
-                    layer,
-                    phase,
-                    len(blocks),
-                    len(owners),
-                    f"ddf::Lowering::{execution.title()}",
-                    f"ddf::Operation::{operation}",
+            for members in self._groups(layer, active, incoming, outgoing, links):
+                self.schedule.append(
+                    dict(info, task_id=len(tasks), logical_task=index)
+                    if self.generated
+                    else dict(info, task_id=len(tasks))
                 )
-            )
-            for core in owners:
-                sends, waits = outgoing[core], incoming[core]
-                blocks.append(
-                    (core, int(core in active), len(packets), len(sends), len(waits), *links.get(core, (0, 0, 0, 0)))
+                tasks.append(
+                    (
+                        layer,
+                        phase,
+                        len(blocks),
+                        len(members),
+                        f"ddf::Lowering::{execution.title()}",
+                        f"ddf::Operation::{operation}",
+                    )
                 )
-                packets.extend(sends)
-                packets.extend(waits)
+                for core in members:
+                    sends, waits = outgoing[core], incoming[core]
+                    blocks.append(
+                        (
+                            core,
+                            int(core in active),
+                            len(packets),
+                            len(sends),
+                            len(waits),
+                            *links.get(core, (0, 0, 0, 0)),
+                        )
+                    )
+                    packets.extend(sends)
+                    packets.extend(waits)
             index += 1
         return tasks, blocks, packets
 
@@ -250,7 +296,7 @@ class Decode:
         tasks, blocks, packets = self.lower()
         with path.open("w") as out:
             print("constexpr bool Packed =", int(self.packed), ";", file=out)
-            print("constexpr bool GraphCopies =", int(not self.packed and not self.debug), ";", file=out)
+            print("constexpr bool GraphCopies =", int(not self.fuse_delivery and not self.debug), ";", file=out)
             print("constexpr bool StageEmbedding =", int(self.embedding_dep == "ddf"), ";", file=out)
             print("constexpr bool DriveEmbedding =", int(self.embedding_dep != "auto"), ";", file=out)
             print("constexpr unsigned EmbeddingOwner =", self.blocks[0][0], ";", file=out)
@@ -313,19 +359,22 @@ class Decode:
         dependencies = operands
         for step in reduction.steps:
             if step == "compute":
+                # Only the fold needs a carry. Every rank, including a
+                # singleton Gate/Up stripe, can start its own product now.
                 partials = self.submit(name, dependencies, part="partial")
-                # Unpaired Gate/Up rows are already final.
-                dependencies = {c: [key] for c, key in partials.items() if c in incoming or c in outgoing}
+                dependencies = {c: [key] for c, key in partials.items()}
                 continue
             nodes = self.submit(
-                name, dependencies, operation="Reduce", execution="split" if step == "reduce" else step, part=step
+                name,
+                dependencies,
+                operation="Reduce",
+                execution="split" if step == "reduce" else step,
+                part="fused" if step == "fused" else "reduce",
             )
             for c, key in nodes.items():
                 move = incoming.get(c)
                 source = (move.source, move.src, move.dst, move.nbytes) if move else (0, 0, 0, 0)
                 self.links[key] = (*source, outgoing.get(c, 0))
-            if step == "reduce":
-                nodes = {**partials, **nodes}
         return {s.core: nodes[s.core] for s in reduction.output.shards}
 
     def explicit_projection(self, name: str, paths, operands):
@@ -408,7 +457,19 @@ class Decode:
             half = (r // 2) % 2
             pairs.append((2 * HEAD, [(core(r + 1), base + (1 - half) * pair), (core(r), base + half * pair)]))
         qkv = self.project("QKV", pairs, {c: [hidden[c]] for c in qcores})
-        attn = self.submit("ATTENTION", {core(r): [qkv[core(r)], qkv[core(r + 2)]] for r in range(0, 32, 4)})
+        current = {core(r): qkv[core(r + 2)] for r in range(0, 32, 4)}
+        if self.generated:
+            # The current KV rows arrive directly from the local projection.
+            # Historical rows are still read from the prefix cache.
+            at, size = address("prepared") + 4 * HEAD, 4 * HEAD
+            current = self.deliver(
+                "KV_APPEND",
+                *(
+                    ([Region(core(r + 2), at, 0, size, qkv[core(r + 2)])], [Region(core(r), at, 0, size)], 1)
+                    for r in range(0, 32, 4)
+                ),
+            )
+        attn = self.submit("ATTENTION", {c: [qkv[c], key] for c, key in current.items()})
         heads = [
             Region(c, address("context"), i * 4 * HEAD, (i + 1) * 4 * HEAD, v) for i, (c, v) in enumerate(attn.items())
         ]

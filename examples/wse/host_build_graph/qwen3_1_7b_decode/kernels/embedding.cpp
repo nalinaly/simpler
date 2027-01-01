@@ -24,8 +24,9 @@ extern "C" void kernel_entry(int64_t *args) {
     constexpr unsigned stride = HIDDEN * sizeof(BF16) + PES * sizeof(float);
     static_assert(PES * stride <= sizeof(Scratch::hidden_archive));
     auto *s = reinterpret_cast<Scratch *>(args[2] + SCRATCH_OFFSET);
-    auto *data = StageEmbedding ? dst.data_as<uint8_t>() + dst.start_offset :
-                                  reinterpret_cast<uint8_t *>(s->hidden_archive) + (rank % PES) * stride;
+    const bool direct = StageEmbedding && !GraphCopies;
+    auto *data = direct ? dst.data_as<uint8_t>() + dst.start_offset :
+                          reinterpret_cast<uint8_t *>(s->hidden_archive) + (rank % PES) * stride;
     float sums[PES];
     for (unsigned i = 0; i < PES; ++i) {
         const auto *lane = src + i * RESIDUAL_LANE_ROWS;
@@ -39,5 +40,5 @@ extern "C" void kernel_entry(int64_t *args) {
         std::memcpy(data + bytes, src + EMBED_CUTS[i], length);
         bytes += length;
     }
-    if (!StageEmbedding) wse::dma_with_notify_sync(args, dst, reinterpret_cast<uint64_t>(data), bytes);
+    if (!direct) wse::tstore_copy(args, dst, reinterpret_cast<uint64_t>(data), bytes);
 }

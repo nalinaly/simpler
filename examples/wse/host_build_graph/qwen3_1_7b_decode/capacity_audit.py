@@ -465,6 +465,20 @@ def global_kv_window(kv, sram):
     return result
 
 
+def check_stores(run, cal):
+    capture = run / "chip_swimlane_records.json"
+    if capture.exists():
+        require(not read(capture).get("dma_records"), "Qwen inter-Core transfers must use TSTORE")
+    writes = {}
+    for core, lane in enumerate(cal["cores"]):
+        for row in lane:
+            for w in row.get("tensor_waits", ()):
+                sender = cal["bindings"][w["task"]]["blocks"][w["block"]]
+                if sender["core"] != core:
+                    writes[w["task"], w["block"], w["slot"]] = w["bytes"]
+    return {"notified_remote_outputs": len(writes), "notified_remote_bytes": sum(writes.values())}
+
+
 def calendars(run, cores, layout, sram, hw, reserve, resident=False, tail=False):
     counts = Counter()
     words_used = set()
@@ -514,6 +528,7 @@ def calendars(run, cores, layout, sram, hw, reserve, resident=False, tail=False)
     require(not any(cal["cores"][len(cores) :]), "Decode scheduled an unused core")
     pe_calls = 0
     waits = 0
+    targets = {}
     pools = {p["core"]: p for p in sram["hbg_pools"]}
     peaks = Counter()
     for root in sram["intermediates"]:
@@ -525,36 +540,7 @@ def calendars(run, cores, layout, sram, hw, reserve, resident=False, tail=False)
             "Decode managed SRAM lifetime or extent",
         )
         peaks[root["core"]] = max(peaks[root["core"]], root["peak"])
-    cross_core = {}
-    capture = run / "chip_swimlane_records.json"
-    if capture.exists():
-        trace = read(capture)
-        if trace["chip_swimlane_level"] >= 2:
-            issued, done = Counter(), Counter()
-            total = notified = 0
-            for r in trace["dma_records"]:
-                if r["phase"] not in ("submit", "complete"):
-                    continue
-                key = r["core_id"], r["request_id"]
-                if r["phase"] == "complete":
-                    done[key] += 1
-                    continue
-                issued[key] += 1
-                require(
-                    r["core_id"] == r["src_core"] != r["dst_core"] and min(r["src_core"], r["dst_core"]) >= 0,
-                    "Decode DMA must push from local SRAM",
-                )
-                size = r["rows"] * r["row_bytes"]
-                total += size
-                if "notify_bytes" in r:
-                    require(r["notify_bytes"] == size, "Decode short DMA notification")
-                    notified += size
-            require(issued and issued == done, "Decode missing DMA completion")
-            cross_core = {
-                "cross_core_dma_count": sum(issued.values()),
-                "cross_core_dma_bytes": total,
-                "notified_dma_bytes": notified,
-            }
+    cross_core = check_stores(run, cal)
     for cid, c in enumerate(sram["cores"]):
         top = c["base"] + hw["sram_bytes_per_core"]
         require(
@@ -594,6 +580,9 @@ def calendars(run, cores, layout, sram, hw, reserve, resident=False, tail=False)
                     "Invalid receiver-local wait in decoder",
                 )
                 waits += 1
+                targets[cid, slot] = max(targets.get((cid, slot), 0), wait["target"])
+    for (cid, slot), target in targets.items():
+        require(pools[cid]["counter_values"][slot] == target, "Unexpected final arrival count")
     expected_layers = {0} if tail else {0, 27} if resident else set(range(28))
     require(set(layer_rows) == expected_layers, "Unexpected calendar layer anchors")
     return {
@@ -613,6 +602,43 @@ def calendars(run, cores, layout, sram, hw, reserve, resident=False, tail=False)
         "reserve_sections_by_kind": dict(counts),
         "distinct_calendar_word_offsets": len(words_used),
     }
+
+
+def check_ordered_reductions(phases, calendar, layers):
+    """Check the actual Core order and the owners of the incoming BF16 carries."""
+    # (ranks, remote links) per layer. Four Gate/Up ranks are singletons.
+    shapes = {"QKV": (32, 16), "OUTPUT_PROJECTION": (16, 12), "GATE_UP": (36, 16), "DOWN": (16, 12)}
+    products, folds, carries = Counter(), Counter(), Counter()
+    for lane in calendar["cores"]:
+        pending = None
+        for row in lane:
+            stage = phases[row["task"]]
+            name = stage["name"]
+            if name not in shapes:
+                continue
+            key = stage["layer"], name
+            inputs = [phases[w["task"]] for w in row.get("tensor_waits", ())]
+            if stage["operation"] == "Compute":
+                require(pending is None and stage.get("part") == "partial", "Overwritten projection partials")
+                require(all(p["operation"] != "Reduce" for p in inputs), "Product waits for an ordered carry")
+                products[key] += 1
+                pending = key
+            else:
+                require(stage["operation"] == "Reduce" and pending == key, "Missing local projection before fold")
+                require(
+                    len(inputs) <= 1
+                    and all(p["operation"] == "Reduce" and (p["layer"], p["name"]) == key for p in inputs),
+                    "Unexpected ordered carry source",
+                )
+                folds[key] += 1
+                carries[key] += len(inputs)
+                pending = None
+        require(pending is None, "Unconsumed projection partials")
+    for layer in layers:
+        for name, (ranks, links) in shapes.items():
+            key = layer, name
+            require(products[key] == folds[key] == ranks and carries[key] == links, f"Incomplete projection {key}")
+    return {"products": sum(products.values()), "folds": sum(folds.values()), "carry_waits": sum(carries.values())}
 
 
 def verify_schedule(run, manifest, summary):
@@ -635,25 +661,33 @@ def verify_schedule(run, manifest, summary):
     summary["tasks"] = dict(kinds)
     summary["fused_deliveries"] = sum("delivery" in phase for phase in phases)
     if "logical_steps" in manifest:
-        require(len(phases) + summary["fused_deliveries"] == manifest["logical_steps"], "Missing logical delivery")
+        logical = {p.get("logical_task", p["task_id"]) for p in phases}
+        require(len(logical) + summary["fused_deliveries"] == manifest["logical_steps"], "Missing logical delivery")
     if mode == "task":
         require(kinds["communication"] and summary["tensor_waits"], "Missing Qwen graph deliveries")
     elif manifest["embedding_dep"] != "auto":
         # One destination may be the token owner. It reads the local row directly.
-        qkv = next(p for p in phases if p["name"] == "QKV")
-        readers = [r for c in cal["cores"] for r in c if r["task"] == qkv["task_id"] and r.get("tensor_waits")]
-        require(
-            len(readers) in (31, 32) and all(len(r["tensor_waits"]) == 1 and not r["sync_waits"] for r in readers),
-            "QKV must wait only on its own remote embedding view",
-        )
+        qkv = {p["task_id"] for p in phases if not p["layer"] and p["name"] == "QKV"}
+        readers = {
+            c
+            for c, lane in enumerate(cal["cores"])
+            for r in lane
+            if r["task"] in qkv
+            for w in r.get("tensor_waits", ())
+            if phases[w["task"]]["name"] in ("EMBED", "HIDDEN_GATHER")
+        }
+        require(len(readers) in (31, 32), "Missing receiver-local QKV embedding")
         summary["embedding_readers"] = len(readers)
     logical = manifest["logical_cross_core_bytes"]
     summary["logical_cross_core_bytes"] = logical
-    if "cross_core_dma_bytes" in summary:
-        physical = summary["cross_core_dma_bytes"]
-        require(0 < physical <= logical, "Qwen DMA exceeds logical bytes")
-        if mode == "task":
-            require(physical == logical, "Incomplete raw BF16 delivery")
+    if mode == "distensor":
+        require(summary["tensor_waits"] and kinds["communication"], "Missing data-driven transfers")
+        require(not any(cal["waits"]) and not cal["sync_words"], "Unexpected Task completion dependency")
+        if manifest["lowering"] != "fused":
+            summary["ordered_reductions"] = check_ordered_reductions(phases, cal, manifest["layers"])
+        for layer in range(28):
+            nodes = [p for p in phases if p["layer"] == layer]
+            require(any(p["name"] == "KV_APPEND" for p in nodes), "Current KV must use local arrival")
 
 
 def audit(run, model, reference, spec):

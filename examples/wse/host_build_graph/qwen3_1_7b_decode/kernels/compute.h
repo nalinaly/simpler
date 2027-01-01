@@ -13,7 +13,7 @@
 #include "layout.h"
 #include "gemv.h"
 #include "intrinsic.h"
-#include <wse/dma.h>
+#include <wse/tensor_store.h>
 #include <wse/group.h>
 #include "routes_types.h"
 #include "hidden_packet.h"
@@ -89,13 +89,53 @@ struct Run {
     int64_t *args;
     Link link{};
     ddf::Stage stage{};
+    const Tensor *carry_input{};
+    unsigned carry_base{};
+    const Tensor *carry_output{};
     void local() const { wse::init_block_group(args).sync(); }
 
-    // A split reduction reopens the PE's FP32 chunks in local SRAM.
-    // A fused or streamed projection folds them in this same invocation.
+    // The independent reduction reopens the PE's FP32 chunks in local
+    // SRAM. The incoming BF16 carry is an input to that Task alone.
     bool partial_only() const { return stage.generated && stage.op == ddf::Operation::Compute; }
-    bool fold_only() const { return stage.communication() && stage.op == ddf::Operation::Reduce; }
+    bool fold_only() const { return GraphCopies && ordered() && stage.lowering != ddf::Lowering::Fused; }
     bool ordered() const { return stage.op == ddf::Operation::Reduce; }
+
+    // The projection owns one contiguous BF16 carry per PE. Gate and Up
+    // store their FP32 chunk sums separately but publish adjacent rows.
+    template <unsigned Rows>
+    void fold_chunks(
+        BF16 *carry, const float *partials, unsigned chunks, unsigned stride = Rows * OUTPUT_ROWS_PER_PE,
+        unsigned pitch = OUTPUT_ROWS_PER_PE
+    ) const {
+        using namespace pto;
+        constexpr unsigned width = OUTPUT_ROWS_PER_PE;
+        using Wide = VecTileM16<float, Rows, width>;
+        using Narrow = VecTileM16<__bf16, Rows, width>;
+        static_assert(3 * Wide::StorageBytes + Narrow::StorageBytes <= gemv::TILE_BYTES);
+        global_tensor<__bf16, RowMajor<Rows, width>> lane(reinterpret_cast<__bf16 *>(carry));
+        Narrow rounded;
+        constexpr auto bytes = Rows * width * sizeof(BF16);
+        if (carry_input) {
+            // Each PE reads just its own stripe from the Ready local view.
+            const auto offset = carry_offset(carry, bytes, carry_base, carry_input->nbytes());
+            const auto *src = carry_input->data_as<uint8_t>() + carry_input->start_offset + offset;
+            global_tensor<const __bf16, RowMajor<Rows, width>> incoming(reinterpret_cast<const __bf16 *>(src));
+            TLOAD(rounded, incoming);
+        } else TLOAD(rounded, lane);
+        // The BF16 boundary follows each FP32 chunk, even across ranks.
+        for (unsigned chunk = 0; chunk < chunks; ++chunk) {
+            global_tensor<const float, RowMajor<DYNAMIC, DYNAMIC>> src(partials + chunk * stride, Rows, width, pitch);
+            Wide value, delta, sum;
+            TCVT(value, rounded);
+            TLOAD(delta, src);
+            TADD(sum, value, delta);
+            TCVT(rounded, sum);
+        }
+        if (carry_output && stage.lowering == ddf::Lowering::Stream) {
+            const auto offset = carry_offset(carry, bytes, link.src, link.bytes);
+            wse::tstore_with_notify(args, *carry_output, rounded, offset);
+        } else TSTORE(lane, rounded);
+    }
 
     bool column_qkv() const { return layer > meta.initial_layer; }
     static unsigned qkv_first(unsigned rank) { return rank % 2 == 0 ? QKV_COLUMN_SPLIT : 0; }
@@ -118,9 +158,32 @@ struct Run {
     void normalize_columns(
         Scratch &s, const BF16 *input, uint64_t weight_offset, float inverse, unsigned first, unsigned end
     ) const {
+        using namespace pto;
+        constexpr unsigned width = OUTPUT_ROWS_PER_PE;
+        constexpr unsigned height = RESIDUAL_LANE_ROWS / width;
+        using Narrow = VecTileM16<__bf16, height, width, DYNAMIC, DYNAMIC>;
+        using Wide = VecTileM16<float, height, width, DYNAMIC, DYNAMIC>;
+        using Input = global_tensor<const __bf16, RowMajor<height, width>>;
+        static_assert(2 * Narrow::StorageBytes + 3 * Wide::StorageBytes <= gemv::TILE_BYTES);
         const auto *gamma = weight(weight_offset);
-        for (unsigned j = first; j < end; ++j)
-            s.normalized[j] = bf(fp(bf(fp(input[j]) * inverse)) * fp(gamma[j]));
+        for (unsigned j = first; j < end;) {
+            const unsigned rows = std::max(1u, (end - j) / width), cols = std::min(width, end - j);
+            Input src(reinterpret_cast<const __bf16 *>(input + j)), scale(reinterpret_cast<const __bf16 *>(gamma + j));
+            global_tensor<__bf16, RowMajor<height, width>> dst(reinterpret_cast<__bf16 *>(s.normalized + j));
+            Narrow x(rows, cols), g(rows, cols);
+            Wide value(rows, cols), product(rows, cols), weight_value(rows, cols);
+            TLOAD(x, src);
+            TLOAD(g, scale);
+            TCVT(value, x);
+            TMULS(product, value, inverse);
+            TCVT(x, product);
+            TCVT(value, x);
+            TCVT(weight_value, g);
+            TMUL(product, value, weight_value);
+            TCVT(x, product);
+            TSTORE(dst, x);
+            j += rows * cols;
+        }
     }
     void project(
         const BF16 *weights, const BF16 *x, unsigned k, unsigned first, float (&out)[32],
@@ -209,9 +272,7 @@ struct Run {
             auto *out = s.gathered[(finish ? pair : carry_pair) + p] + first_row;
             if (!finish) std::fill_n(out, rows, BF16{0});
             else if (ordered()) acquire_carry(out, rows, wire::Qkv + p * PES);
-            for (unsigned chunk = low_chunk; chunk < high_chunk; ++chunk)
-                for (unsigned row = 0; row < rows; ++row)
-                    out[row] = bf(fp(out[row]) + partials[(p * QKV_CHUNKS + chunk) * rows + row]);
+            fold_chunks<1>(out, partials + (p * QKV_CHUNKS + low_chunk) * rows, high_chunk - low_chunk);
             if (ordered() && !finish) push_carry(out, rows * sizeof(BF16), wire::Qkv + p * PES);
         }
         if (!finish) return;
@@ -234,8 +295,8 @@ struct Run {
         for (unsigned row = first; row < std::min(end, pos); ++row)
             consume(row, page[row - first]);
         if (end > pos) {
-            // The completed QKV task has appended this token.
-            copy(kv_row(value, pos), page[0], HEAD * sizeof(BF16));
+            const auto *current = GraphCopies && Packed ? s.prepared[2 + unsigned(value)] : kv_row(value, pos);
+            copy(current, page[0], HEAD * sizeof(BF16));
             consume(pos, page[0]);
         }
     }
@@ -363,9 +424,7 @@ struct Run {
         if (column_group) {
             if (ordered()) acquire_carry(carry, rows, wire::Output);
         } else std::fill_n(carry, rows, BF16{0});
-        for (unsigned chunk = 0; chunk < chunks; ++chunk)
-            for (unsigned row = 0; row < rows; ++row)
-                carry[row] = bf(fp(carry[row]) + partials[chunk * rows + row]);
+        fold_chunks<rows / OUTPUT_ROWS_PER_PE>(carry, partials, chunks);
 
         if (ordered() && link.successor) push_carry(carry, rows * sizeof(BF16), wire::Output);
         if (column_group + 1 == PES) {
@@ -471,9 +530,7 @@ struct Run {
         if (column_group) {
             if (ordered()) acquire_carry(carry, rows, wire::Down);
         } else std::fill_n(carry, rows, BF16{0});
-        for (unsigned chunk = 0; chunk < chunks; ++chunk)
-            for (unsigned row = 0; row < rows; ++row)
-                carry[row] = bf(fp(carry[row]) + partials[chunk * rows + row]);
+        fold_chunks<rows / OUTPUT_ROWS_PER_PE>(carry, partials, chunks);
 
         if (ordered() && link.successor) push_carry(carry, rows * sizeof(BF16), wire::Down);
         if (column_group + 1 == PES) {
@@ -489,8 +546,8 @@ struct Run {
         }
     }
     float *temporary_partial_sums(Scratch &s) const { return s.logits + pe * (MAX_VOCAB / PES); }
-    unsigned gate_up_first_row() const { return (pe + PES - (core + layer) % PES) % PES * OUTPUT_ROWS_PER_PE; }
     int gate_partner() const { return meta.gate_partners[layer][core]; }
+    unsigned gate_first_block() const { return gate_partner() ? pe : (pe + PES - (core + layer) % PES) % PES; }
     std::pair<unsigned, unsigned> gate_columns() const {
         const int partner = gate_partner();
         return {partner < 0 ? GATE_COLUMN_SPLIT : 0, partner > 0 ? GATE_COLUMN_SPLIT : HIDDEN};
@@ -503,7 +560,7 @@ struct Run {
         Scratch &s, unsigned col0, unsigned width, unsigned blocks, unsigned chunks, unsigned batch, float *partials
     ) const {
         constexpr unsigned rows = OUTPUT_ROWS_PER_PE;
-        for (unsigned block = pe; block < blocks; block += PES) {
+        for (unsigned block = gate_first_block(); block < blocks; block += PES) {
             gemv::PairedProjection projection(
                 {weight(w.gate) + block * rows * width, weight(w.up) + block * rows * width}, s.normalized + col0,
                 width, nullptr
@@ -532,7 +589,10 @@ struct Run {
         constexpr unsigned max_chunks = (max_width + PROJECTION_ROUND_STEP - 1) / PROJECTION_ROUND_STEP;
         constexpr unsigned max_blocks = GATE_PAIR_ROWS / rows;
         static_assert(PES * 2 * max_chunks * ((max_blocks + PES - 1) / PES) * rows <= MAX_VOCAB);
-        const unsigned other = gate_neighbour(), low_core = std::min(core, other), high_core = std::max(core, other);
+        static_assert(2 * QKV_CHUNKS * ((MAX_FFN / rows + PES - 1) / PES) * rows <= MAX_VOCAB / PES);
+        const bool paired = gate_partner() != 0;
+        const unsigned other = paired ? gate_neighbour() : core;
+        const unsigned low_core = std::min(core, other), high_core = std::max(core, other);
         const unsigned blocks = (ffn_begin(high_core + 1) - ffn_begin(low_core)) / rows;
         const auto [col0, col1] = gate_columns();
         const unsigned width = col1 - col0;
@@ -540,47 +600,27 @@ struct Run {
         auto *partials = temporary_partial_sums(s);
         if (!fold_only()) compute_gate_chunks(s, col0, width, blocks, chunks, (1u << chunks) - 1, partials);
         if (partial_only()) return;
-        const bool finish = col0 != 0;
-        auto *lane_carry = s.gate_carry + gate_pe_offset(blocks, pe);
-        if (finish && ordered()) acquire_carry(lane_carry, gate_pe_values(blocks, pe), wire::Gate);
+        const unsigned start = gate_first_block();
+        auto *lane_carry = s.gate_carry + gate_pe_offset(blocks, start);
+        if (col0 && ordered()) acquire_carry(lane_carry, gate_pe_values(blocks, pe), wire::Gate);
         unsigned count = 0;
-        for (unsigned block = pe; block < blocks; block += PES) {
+        for (unsigned block = start; block < blocks; block += PES) {
             BF16 *carry = lane_carry + count * 2 * rows;
-            if (!finish) std::fill_n(carry, 2 * rows, BF16{0});
-            for (unsigned p = 0; p < 2; ++p) {
-                auto *out = carry + p * rows;
-                for (unsigned chunk = 0; chunk < chunks; ++chunk) {
-                    const auto *sum = partials + ((count * 2 + p) * chunks + chunk) * rows;
-                    for (unsigned row = 0; row < rows; ++row)
-                        out[row] = bf(fp(out[row]) + sum[row]);
-                }
-            }
-            if (finish) {
+            if (!col0) std::fill_n(carry, 2 * rows, BF16{0});
+            fold_chunks<2>(carry, partials + count * 2 * chunks * rows, chunks, rows, chunks * rows);
+            if (col1 == HIDDEN) {
                 BF16 out[rows];
                 for (unsigned row = 0; row < rows; ++row) {
                     const float gate = fp(carry[row]), up = fp(carry[rows + row]);
                     out[row] = bf(fp(bf(gate / (1.f + std::exp(-gate)))) * up);
                 }
-                std::memcpy(s.gate_wire + block * rows * sizeof(BF16), out, rows * sizeof(BF16));
+                if (paired) std::memcpy(s.gate_wire + block * rows * sizeof(BF16), out, rows * sizeof(BF16));
+                else std::copy_n(out, rows, s.ffn + block * rows);
             }
             ++count;
         }
         s.ffn_tiles[layer][pe] = count;
-        if (ordered() && !finish) push_carry(lane_carry, gate_pe_values(blocks, pe) * sizeof(BF16), wire::Gate);
-    }
-    void gate_up(Scratch &s) const {
-        float gate[32], up[32];
-        unsigned blocks = 0;
-        for (unsigned first = gate_up_first_row(); first < w.ffn_width; first += PES * OUTPUT_ROWS_PER_PE) {
-            project(weight(w.gate), s.normalized, HIDDEN, first, gate);
-            project(weight(w.up), s.normalized, HIDDEN, first, up);
-            for (unsigned j = 0; j < 32; ++j) {
-                float g = fp(bf(gate[j])), u = fp(bf(up[j]));
-                s.ffn[first + j] = bf(fp(bf(g / (1.f + std::exp(-g)))) * u);
-            }
-            ++blocks;
-        }
-        s.ffn_tiles[layer][pe] = blocks;
+        if (ordered() && col1 < HIDDEN) push_carry(lane_carry, gate_pe_values(blocks, pe) * sizeof(BF16), wire::Gate);
     }
     void store_vocab_logit(Scratch &s, unsigned index, float rounded, Scratch::Candidate &best) const {
         const BF16 bits = bf(rounded);
@@ -609,7 +649,7 @@ struct Run {
     void pack_frame(void *data, unsigned bytes, unsigned record) const {
         store_ready(wire::slot(core, record), wire::pack(data, bytes));
     }
-    // The producer publishes the encoded length before submitting its DMA.
+    // The producer publishes the encoded length before the synchronous store.
     // A receiver first observes a local arrival for this exact packet, then
     // consumes all bytes even when the transport completes it in fragments.
     static unsigned length_slot(unsigned owner, unsigned slot) {
@@ -628,9 +668,9 @@ struct Run {
             if (dst != src) std::memmove(base(core) + dst, base(core) + src, length);
             __atomic_store_n(arrival, length, __ATOMIC_RELEASE);
         } else {
-            wse::dma_copy_sync(
-                args, {meta.local_base[peer] + dst, meta.local_base[core] + src, 1, length, 0, 0,
-                       reinterpret_cast<uint64_t>(arrival)}
+            wse::tstore_bytes(
+                args, meta.local_base[peer] + dst, meta.local_base[core] + src, length,
+                reinterpret_cast<uint64_t>(arrival)
             );
         }
     }
@@ -652,19 +692,33 @@ struct Run {
     void receive(const Packet &packet) const { await(packet.slot, packet.dst, packet.bytes, packet.frame != 0); }
     unsigned carry_slot(unsigned record) const { return 64 + pe + (record == wire::Qkv + PES ? PES : 0); }
     void acquire_carry(BF16 *dst, unsigned count, unsigned record) const {
+        if (GraphCopies && Packed) return;
         await(carry_slot(record), reinterpret_cast<uint64_t>(dst) - meta.local_base[core], count * sizeof(BF16), true);
     }
+    unsigned carry_offset(const void *data, unsigned bytes, uint64_t start, uint64_t extent) const {
+        const auto src = reinterpret_cast<uint64_t>(data) - meta.local_base[core];
+        if (bytes > extent || src < start || src - start > extent - bytes)
+            throw std::logic_error("Qwen carry outside its ordered stripe");
+        return src - start;
+    }
     void push_carry(void *data, unsigned bytes, unsigned record) const {
-        pack_frame(data, bytes, record + pe);
-        if (stage.lowering == ddf::Lowering::Fused) local();
-        const unsigned src = reinterpret_cast<uint64_t>(data) - meta.local_base[core];
-        if (!link.successor || src < link.src || src + bytes > link.src + link.bytes)
-            throw std::logic_error("Qwen carry outside ordered source");
-        send({link.successor - 1, src, link.dst + src - link.src, bytes, record + pe + 1, carry_slot(record)});
+        if (!link.successor || (GraphCopies && Packed && !carry_output)) throw std::logic_error("missing carry output");
+        if (carry_output && stage.lowering == ddf::Lowering::Stream) return;  // Already sent from the Tile.
+        const auto offset = carry_offset(data, bytes, link.src, link.bytes);
+        if (carry_output) {
+            if (stage.lowering == ddf::Lowering::Fused) local();
+            wse::tstore_copy(args, *carry_output, reinterpret_cast<uint64_t>(data), bytes, offset);
+        } else {
+            pack_frame(data, bytes, record + pe);
+            send(
+                {link.successor - 1, link.src + offset, link.dst + offset, bytes, record + pe + 1, carry_slot(record)}
+            );
+        }
     }
     void pack_lane(Scratch &s, BF16 *data, unsigned lane, unsigned role) const {
         const auto *rows = data + lane * RESIDUAL_LANE_ROWS;
         s.rms_values[layer][role == wire::Attention][lane] = dot(rows, rows, RESIDUAL_LANE_ROWS);
+        if (GraphCopies) return;
         for (unsigned i = 0; i < EMBED_RECORDS; ++i) {
             const unsigned first = EMBED_CUTS[i];
             if (first / RESIDUAL_LANE_ROWS == lane)
@@ -674,6 +728,7 @@ struct Run {
     // Each source can straddle a consumer K boundary. Encode each intersection
     // once for all replicas. No other Core is involved in this local rendezvous.
     void pack_columns(void *data, unsigned first, unsigned end, const unsigned *cuts, unsigned role) const {
+        if (GraphCopies) return;
         local();
         const unsigned low = std::max(first, cuts[pe]);
         const unsigned high = std::min(end, cuts[pe + 1]);
@@ -689,8 +744,10 @@ struct Run {
             local();
         } else if (phase != VOCAB) {
             const auto columns = phase == QKV ? std::make_pair(qkv_first(rank), qkv_end(rank)) : gate_columns();
-            first = std::max(first, columns.first);
-            end = std::min(end, columns.second);
+            // Divide only the requested K range across all four PEs.
+            const auto blocks = (columns.second - columns.first + OUTPUT_ROWS_PER_PE - 1) / OUTPUT_ROWS_PER_PE;
+            first = columns.first + (pe * blocks / PES) * OUTPUT_ROWS_PER_PE;
+            end = std::min(columns.second, columns.first + ((pe + 1) * blocks / PES) * OUTPUT_ROWS_PER_PE);
         }
         float sum = 0;
         for (float partial : s.rms_partial)
@@ -727,9 +784,8 @@ struct Run {
             break;
         case GATE_UP:
             if (!fold_only()) split_norm(s, s.after_attention, w.post_norm);
-            if (gate_partner()) gate_up_columns(s);
-            else gate_up(s);
-            if (stage.generated && (!gate_partner() || (ordered() && gate_partner() < 0))) {
+            gate_up_columns(s);
+            if (stage.generated && ordered() && gate_partner() <= 0) {
                 const unsigned peer = gate_partner() ? gate_neighbour() : core;
                 void *data = gate_partner() ? static_cast<void *>(s.gate_wire) : static_cast<void *>(s.ffn);
                 pack_columns(

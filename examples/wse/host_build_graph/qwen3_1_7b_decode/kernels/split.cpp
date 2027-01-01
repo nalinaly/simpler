@@ -11,12 +11,13 @@
 #include "ddf/ddf.h"
 #include "routes_types.h"
 #include <array>
+#include <map>
 #include <stdexcept>
 #include <vector>
 
 namespace {
 using namespace qwen;
-constexpr unsigned CopyKernel = 3, EmbeddingKernel = 4;
+constexpr unsigned CopyKernel = 3, EmbeddingKernel = 4, CarryKernel = 5;
 struct Input {
     ddf::View value;
     unsigned offset;
@@ -33,6 +34,7 @@ void embedding(const ChipTaskArgs &a, Pending &pending) {
     WseLaunchSpec launch;
     std::vector<ddf::Block> transfers;
     transfers.reserve(QKV_CORES);
+    std::map<unsigned, std::vector<ddf::Shard>> replicas;
     auto row = a.tensor(EmbeddingOwner).ref().slice(0, EmbeddingOffset, EmbeddingOffset + HIDDEN * sizeof(BF16));
     for (unsigned c = 0; c < QKV_CORES; ++c) {
         // The local rank consumes the weight row directly. Including an AUTO
@@ -43,11 +45,17 @@ void embedding(const ChipTaskArgs &a, Pending &pending) {
         }
         const auto size = embedding_bytes(c);
         auto &packet = pending[c].emplace_back(Input{buffer(c, size, DriveEmbedding), 0});
+        if (GraphCopies) {
+            auto &set = replicas[EmbeddingMask[c]];
+            set.push_back({c, packet.value});
+            if (set.size() > 1) continue;
+        }
         auto &producer = producers[c];
         producer.add_input(row);
         if (StageEmbedding) {
-            auto &copy =
-                transfers.emplace_back(ddf::Block{EmbeddingOwner, buffer(EmbeddingOwner, size, false), packet.value});
+            auto &copy = transfers.emplace_back(
+                ddf::Block{EmbeddingOwner, buffer(EmbeddingOwner, size, GraphCopies), packet.value}
+            );
             producer.add_output(copy.input);
         } else producer.add_output(packet.value);
         producer.add_scalar(a.scalar(3 + EmbeddingOwner));
@@ -59,10 +67,34 @@ void embedding(const ChipTaskArgs &a, Pending &pending) {
     group.launch_spec.set_block_num(launch.block_args.size());
     rt_submit_wse_task(EmbeddingKernel, group, launch);
     if (StageEmbedding) ddf::submit(CopyKernel, transfers);
+    for (const auto &[mask, receivers] : replicas) {
+        if (receivers.size() > 1)
+            ddf::all_gather_into(CopyKernel, {receivers.front()}, {receivers.begin() + 1, receivers.end()});
+    }
+}
+
+// The input contract is a list of local ranges per consumer. The framework
+// finds the common frames and schedules the gather and relay Blocks.
+void redistribute(const ChipTaskArgs &a, const Task &task, Pending &pending) {
+    std::vector<ddf::Delivery> requests;
+    std::vector<unsigned> indices;
+    for (unsigned i = task.first; i < task.first + task.count; ++i) {
+        const auto &b = Blocks[i];
+        if (!b.waits) continue;
+        auto &request = requests.emplace_back(ddf::Delivery{b.core, {}});
+        indices.push_back(i);
+        for (unsigned j = 0; j < b.waits; ++j) {
+            const auto &p = Packets[b.start + b.sends + j];
+            request.pieces.push_back({p.peer, a.tensor(p.peer).ref().slice(0, p.src, p.src + p.bytes)});
+        }
+    }
+    auto frames = ddf::redistribute(CopyKernel, requests);
+    for (size_t i = 0; i < frames.size(); ++i)
+        pending[requests[i].core].push_back({frames[i], indices[i] + 1});
 }
 
 // A fixed-width delivery gets a contiguous landing view on each receiver.
-// All its writers issue their own DMA and the next local compute Block takes
+// Writers issue TSTORE and the next local compute Block takes
 // the landing view as an actual input. Local contributions use AUTO.
 void deliver(const ChipTaskArgs &a, const Task &task, Pending &pending) {
     std::vector<ddf::Block> moves;
@@ -91,10 +123,14 @@ void deliver(const ChipTaskArgs &a, const Task &task, Pending &pending) {
 void compute(const ChipTaskArgs &a, Pending &pending, unsigned index) {
     const auto &task = Tasks[index];
     WseLaunchSpec launch;
+    // Activation copies read local slices of Scratch. Only the owning
+    // Block can overwrite those slices. Ordered carries have separate slots.
+    launch.local_sram_order = GraphCopies && Packed;
     launch.thread_num = task.phase == LOCAL_BEST || task.phase == GREEDY ? 1 : PES;
     std::vector<CoreTaskArgs> blocks(task.count);
     std::vector<ddf::View> scratch(task.count);
     const auto count = pending[Blocks[task.first].core].size();
+    const bool send = GraphCopies && Packed && Blocks[task.first].link.successor;
     for (unsigned i = 0; i < task.count; ++i) {
         const auto &b = Blocks[task.first + i];
         auto &args = blocks[i];
@@ -107,7 +143,15 @@ void compute(const ChipTaskArgs &a, Pending &pending, unsigned index) {
         if (inputs.size() != count || count > 2) throw std::logic_error("Qwen phase input arity");
         for (const auto &input : inputs)
             args.add_input(input.value);
-        for (unsigned j = count; j < 2; ++j)
+        if (send) {
+            if (!b.link.successor || b.link.successor > CORES || b.link.dst < SCRATCH_OFFSET ||
+                b.link.dst + uint64_t(b.link.bytes) > SCRATCH_OFFSET + sizeof(Scratch))
+                throw std::logic_error("Invalid ordered carry");
+            const auto peer = b.link.successor - 1;
+            auto &carry = pending[peer].emplace_back(Input{buffer(peer, b.link.bytes, true), b.link.dst});
+            args.add_output(carry.value);
+        }
+        for (unsigned j = count + send; j < 3; ++j)
             args.add_scalar(0);
         for (unsigned j = 0; j < 2; ++j)
             args.add_scalar(j < count ? inputs[j].offset : 0);
@@ -119,11 +163,12 @@ void compute(const ChipTaskArgs &a, Pending &pending, unsigned index) {
         args.add_scalar(a.scalar(2));
         args.add_scalar(index);
         args.add_scalar(task.first + i);
+        args.add_scalar(count);
         launch.block_args.push_back(&args);
     }
     CoreTaskArgs group;
     group.launch_spec.set_block_num(task.count);
-    rt_submit_wse_task(count, group, launch);
+    rt_submit_wse_task((send ? CarryKernel : 0) + count, group, launch);
     for (unsigned i = 0; i < task.count; ++i)
         pending[Blocks[task.first + i].core].clear();
 }
@@ -141,8 +186,10 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
         const auto &task = Tasks[index];
         if (Packed && task.phase == EMBED) embedding(a, pending);
         else if (Packed && !task.layer && task.phase == HIDDEN_GATHER) continue;
-        else if (GraphCopies && task.op > ddf::Operation::Compute) deliver(a, task, pending);
-        else compute(a, pending, index);
+        else if (GraphCopies && task.op > ddf::Operation::Compute && task.op != ddf::Operation::Reduce) {
+            if (Packed) redistribute(a, task, pending);
+            else deliver(a, task, pending);
+        } else compute(a, pending, index);
         if (rt_is_fatal()) return;
     }
 }

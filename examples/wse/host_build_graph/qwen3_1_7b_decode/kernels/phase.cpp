@@ -16,7 +16,21 @@ using namespace qwen;
 
 void consume(const Run &run, const Tensor &input, unsigned offset) {
     const auto *data = input.data_as<uint8_t>() + input.start_offset;
+    if (offset && offset < qwen::SCRATCH_OFFSET && GraphCopies && Packed) {
+        const auto &block = Blocks[offset - 1];
+        uint64_t cursor = 0;
+        for (unsigned i = 0; i < block.waits; ++i) {
+            const auto &part = Packets[block.start + block.sends + i];
+            if (cursor + part.bytes > input.nbytes()) throw std::logic_error("incomplete Qwen activation");
+            std::memcpy(run.base(run.core) + part.dst, data + cursor, part.bytes);
+            cursor += part.bytes;
+        }
+        if (cursor != input.nbytes()) throw std::logic_error("invalid Qwen activation extent");
+        return;
+    }
     if (offset) {
+        if (offset < qwen::SCRATCH_OFFSET || offset + input.nbytes() > qwen::SCRATCH_OFFSET + sizeof(Scratch))
+            throw std::logic_error("Qwen input outside local Scratch");
         std::memcpy(run.base(run.core) + offset, data, input.nbytes());
         return;
     }
@@ -45,16 +59,23 @@ void consume(const Run &run, const Tensor &input, unsigned offset) {
 }  // namespace
 
 extern "C" void kernel_entry(int64_t *args) {
-    auto run = qwen::make_run(args, args + 5);
-    const auto &task = qwen::Tasks[args[11]];
-    const auto &block = qwen::Blocks[args[12]];
+    auto run = qwen::make_run(args, args + 6);
+    const auto &task = qwen::Tasks[args[12]];
+    const auto &block = qwen::Blocks[args[13]];
     run.link = block.link;
     run.stage = {static_cast<uint16_t>(task.phase + 1), task.op, qwen::Packed, task.execution};
     const unsigned threads = task.phase == qwen::LOCAL_BEST || task.phase == qwen::GREEDY ? 1 : qwen::PES;
-    if (args[1]) {
+    const unsigned inputs = args[14];
+    if (qwen::Packed && qwen::GraphCopies && block.link.successor)
+        run.carry_output = reinterpret_cast<const Tensor *>(args[1 + inputs]);
+    if (inputs && run.fold_only()) {
+        if (inputs != 1) throw std::logic_error("Expected a single ordered carry");
+        run.carry_input = reinterpret_cast<const Tensor *>(args[1]);
+        run.carry_base = args[4];
+    } else if (inputs) {
         if (!run.pe) {
-            consume(run, *reinterpret_cast<const Tensor *>(args[1]), args[3]);
-            if (args[2]) consume(run, *reinterpret_cast<const Tensor *>(args[2]), args[4]);
+            for (unsigned i = 0; i < inputs; ++i)
+                consume(run, *reinterpret_cast<const Tensor *>(args[1 + i]), args[4 + i]);
         }
         if (threads > 1) run.local();
     }

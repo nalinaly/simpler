@@ -189,7 +189,7 @@ def test_redistribute_rows_prefer_local_and_reject_unreduced_values():
 
 
 @pytest.mark.parametrize(
-    ("policy", "steps"), [("split", ("compute", "reduce")), ("fused", ("fused",)), ("stream", ("stream",))]
+    ("policy", "steps"), [("split", ("compute", "reduce")), ("fused", ("fused",)), ("stream", ("compute", "stream"))]
 )
 def test_ordered_reduction_keeps_the_declared_rank_chain(policy, steps):
     t = DistTensor("carry", (8,), "bf16", version=3)
