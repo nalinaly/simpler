@@ -9,10 +9,12 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include "../../../../common/communication/phase.h"
 #include "kernel.h"
 
 namespace dsv41::retrieval::c2 {
 inline void run(int64_t *args) {
+    const dsv41::Phase phase(args[ScanFields]);
     const unsigned pe = get_pe_id();
     const unsigned groups = args[ScanFields];
     const uint64_t control = args[ScanFields + 1];
@@ -33,14 +35,14 @@ inline void run(int64_t *args) {
     if (active) {
         comm = local ? (root ? reinterpret_cast<CommArena *>(frame + comm_offset) : field<CommArena>(args, 6)) :
                        field<CommArena>(args, 4);
-        index_scan_tile::announce_remote_panels(args, comm, reinterpret_cast<Plan *>(frame), nullptr, pe);
+        if (phase(1)) index_scan_tile::announce_remote_panels(args, comm, reinterpret_cast<Plan *>(frame), nullptr, pe);
         if (comm->config.server_arena_addr)
             server = replica ? reinterpret_cast<ServerArena *>(reinterpret_cast<uint8_t *>(comm) + CommLeafBytes) :
                                field<ServerArena>(args, 7);
     } else if (local) {
         server = field<ServerArena>(args, 2);
     } else if (*field<uint32_t>(args, 1) || *field<uint64_t>(args, 2) || !*field<uint32_t>(args, 3)) __builtin_trap();
-    index_scan_tile::serve_cache_readers(args, server, pe, block);
+    if (phase(1)) index_scan_tile::serve_cache_readers(args, server, pe, block);
     if (active) {
         const auto &p = *reinterpret_cast<Plan *>(frame);
         if (p.capacity == 128) select<128>(args, comm, p, frame, pe, block, group);
@@ -49,7 +51,7 @@ inline void run(int64_t *args) {
     }
     pipe_sync();
     group.sync();
-    if (!pe) {
+    if (phase(6) && !pe) {
         if (!active) {
             if (replica) {
                 const auto *control = field<uint32_t>(args, 5);
@@ -80,7 +82,9 @@ namespace dsv41::retrieval::c1 {
 using c2::field;
 inline void run(int64_t *args) {
     const auto pe = get_pe_id();
-    const uint64_t groups = args[ScanFields], control = args[ScanFields + 1];
+    const dsv41::Phase phase(args[ScanFields]);
+    const unsigned groups = args[ScanFields];
+    const uint64_t control = args[ScanFields + 1];
     const auto mask = static_cast<unsigned>(control >> 32) & 255;
     auto block = wse::init_block_group(args);
     auto group = wse::init_group(args, groups & 255);
@@ -103,10 +107,12 @@ inline void run(int64_t *args) {
     } else p = *reinterpret_cast<Plan *>(frame);
     const auto roles = p.member.roles;
     const auto *candidates = (roles & Rescan) && !(mask & (1u << 6)) ? field<uint32_t>(args, 6) : nullptr;
-    index_scan_tile::announce_remote_panels(args, comm, &p, candidates, pe);
-    index_scan_tile::serve_cache_readers(
-        args, reinterpret_cast<ServerArena *>(comm->config.server_arena_addr), pe, block
-    );
+    if (phase(1)) {
+        index_scan_tile::announce_remote_panels(args, comm, &p, candidates, pe);
+        index_scan_tile::serve_cache_readers(
+            args, reinterpret_cast<ServerArena *>(comm->config.server_arena_addr), pe, block
+        );
+    }
     if (p.capacity) {
         const bool local_rows = p.rows && (roles & LocalCache);
         auto select = [&](auto size) {
@@ -145,7 +151,7 @@ inline void run(int64_t *args) {
         pipe_sync();
         group.sync();
     }
-    if (roles & Role::Return) {
+    if (phase(5) && (roles & Role::Return)) {
         pipe_sync();
         group.sync();
         if (!pe && comm->config.has_return) {
@@ -162,7 +168,7 @@ inline void run(int64_t *args) {
         pipe_sync();
         group.sync();
     }
-    if (roles & Role::C1) {
+    if (phase(6) && (roles & Role::C1)) {
         pipe_sync();
         group.sync();
         if (!pe && comm->config.has_c1) {
@@ -173,7 +179,7 @@ inline void run(int64_t *args) {
         }
         pipe_sync();
         group.sync();
-    } else if (comm->config.has_c2_fa) {
+    } else if (phase(6) && comm->config.has_c2_fa) {
         pipe_sync();
         group.sync();
         if (!pe) {

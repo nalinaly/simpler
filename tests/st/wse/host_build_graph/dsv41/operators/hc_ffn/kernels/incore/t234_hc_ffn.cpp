@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include "../../../../common/communication/phase.h"
 #include "../../../../kernels/incore/kernel.h"
 #include <pto/pto-inst.hpp>
 #include <wse/pipe_sync.h>
@@ -408,6 +409,7 @@ uint8_t *operand_pointer(int64_t value) {
 }
 }  // namespace
 extern "C" void kernel_entry(int64_t *args) {
+    const dsv41::Phase phase(args[8]);
     using namespace mhc_ref;
     const unsigned rank = args[8], id = args[9], pe = get_pe_id();
     const uint64_t word = static_cast<uint64_t>(args[10]);
@@ -429,6 +431,7 @@ extern "C" void kernel_entry(int64_t *args) {
         }
     };
     if (rank == mhc_ref::kOwnerCount) {
+        if (!phase(1)) return;
         if (!pe && send_count) push_sends();
         pipe_sync();
         return;
@@ -441,7 +444,7 @@ extern "C" void kernel_entry(int64_t *args) {
         pipe_sync();
         // Every producer Device reaches this Group after its incoming tasks.
         group.sync();
-        if (mask & 8u) {
+        if (phase(1) && (mask & 8u)) {
             if (!pe) {
                 push_sends();
                 const auto *src_cores = reinterpret_cast<const uint32_t *>(arena + layout::EXCHANGE + 32);
@@ -467,53 +470,59 @@ extern "C" void kernel_entry(int64_t *args) {
         group.sync();
         auto *work = reinterpret_cast<float *>(arena + layout::WORK);
         auto *statistics = reinterpret_cast<float *>(arena + layout::STATISTICS);
-        post_and_mix_ffn(
-            rank, pe, residual, attention, coeff, reinterpret_cast<float *>(io + layout::FN),
-            reinterpret_cast<BF *>(operand_pointer(args[5])), work, statistics,
-            reinterpret_cast<BF *>(arena + layout::PRE_NORM)
-        );
-        pipe_sync();
         // Keep the FP64 totals for RMSNorm and round the coefficient statistics to FP32.
         static_assert(8 * kStatSlots * sizeof(double) == layout::PAYLOAD);
         auto *partial = reinterpret_cast<double *>(arena + layout::PARTIAL);
         auto *total = reinterpret_cast<double *>(arena + layout::TOTAL);
-        for (unsigned row = 2 * pe; row < 2 * pe + 2; ++row) {
-            GlobalRow<float, kStatSlots> src(statistics + row * kStatSlots);
-            GlobalRow<double, kStatSlots> dst(partial + row * kStatSlots);
-            TileRow<float, kStatSlots> value;
-            TileRow<double, kStatSlots> wide;
-            TLOAD(value, src);
-            TCVT(wide, value);
-            TSTORE(dst, wide);
+        if (phase(2)) {
+            post_and_mix_ffn(
+                rank, pe, residual, attention, coeff, reinterpret_cast<float *>(io + layout::FN),
+                reinterpret_cast<BF *>(operand_pointer(args[5])), work, statistics,
+                reinterpret_cast<BF *>(arena + layout::PRE_NORM)
+            );
+            pipe_sync();
+            for (unsigned row = 2 * pe; row < 2 * pe + 2; ++row) {
+                GlobalRow<float, kStatSlots> src(statistics + row * kStatSlots);
+                GlobalRow<double, kStatSlots> dst(partial + row * kStatSlots);
+                TileRow<float, kStatSlots> value;
+                TileRow<double, kStatSlots> wide;
+                TLOAD(value, src);
+                TCVT(wide, value);
+                TSTORE(dst, wide);
+            }
+            // One Core submits all eight rows together after every local producer finishes.
+            pipe_sync();
+            block.sync();
         }
-        // One Core submits all eight rows together after every local producer finishes.
-        pipe_sync();
-        block.sync();
-        if (pe == 0) {
-            const auto *collective =
-                reinterpret_cast<const wse::CollectiveGroup<layout::RANKS> *>(arena + layout::TABLE);
-            const auto *buffers =
-                reinterpret_cast<const std::array<wse::CollectiveBuffer, layout::RANKS> *>(collective + 1);
-            wse::allreduce<double>(args, *collective, *buffers, layout::PAYLOAD, wse::ReduceOp::SUM);
+        if (phase(3)) {
+            if (pe == 0) {
+                const auto *collective =
+                    reinterpret_cast<const wse::CollectiveGroup<layout::RANKS> *>(arena + layout::TABLE);
+                const auto *buffers =
+                    reinterpret_cast<const std::array<wse::CollectiveBuffer, layout::RANKS> *>(collective + 1);
+                wse::allreduce<double>(args, *collective, *buffers, layout::PAYLOAD, wse::ReduceOp::SUM);
+            }
+            block.sync();
         }
-        block.sync();
-        for (unsigned row = 2 * pe; row < 2 * pe + 2; ++row) {
-            GlobalRow<double, kStatSlots> src(total + row * kStatSlots);
-            GlobalRow<float, kStatSlots> dst(statistics + row * kStatSlots);
-            TileRow<double, kStatSlots> wide;
-            TileRow<float, kStatSlots> value;
-            TLOAD(wide, src);
-            TCVT(value, wide);
-            TSTORE(dst, value);
+        if (phase(4)) {
+            for (unsigned row = 2 * pe; row < 2 * pe + 2; ++row) {
+                GlobalRow<double, kStatSlots> src(total + row * kStatSlots);
+                GlobalRow<float, kStatSlots> dst(statistics + row * kStatSlots);
+                TileRow<double, kStatSlots> wide;
+                TileRow<float, kStatSlots> value;
+                TLOAD(wide, src);
+                TCVT(value, wide);
+                TSTORE(dst, value);
+            }
+            pipe_sync();
+            normalize_ffn_owner(
+                rank, pe, total, reinterpret_cast<float *>(io + layout::SCALE),
+                reinterpret_cast<float *>(io + layout::BIAS), reinterpret_cast<BF *>(io + layout::GAMMA), work,
+                statistics, reinterpret_cast<float *>(operand_pointer(args[7])),
+                reinterpret_cast<BF *>(arena + layout::PRE_NORM), reinterpret_cast<BF *>(operand_pointer(args[6]))
+            );
+            pipe_sync();
+            block.sync();
         }
-        pipe_sync();
-        normalize_ffn_owner(
-            rank, pe, total, reinterpret_cast<float *>(io + layout::SCALE),
-            reinterpret_cast<float *>(io + layout::BIAS), reinterpret_cast<BF *>(io + layout::GAMMA), work, statistics,
-            reinterpret_cast<float *>(operand_pointer(args[7])), reinterpret_cast<BF *>(arena + layout::PRE_NORM),
-            reinterpret_cast<BF *>(operand_pointer(args[6]))
-        );
-        pipe_sync();
-        block.sync();
     });
 }

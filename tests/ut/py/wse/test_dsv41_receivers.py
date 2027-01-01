@@ -109,3 +109,26 @@ def test_nested_carrier_is_limited_to_submitted_bytes(worker):
     for size in (window.nbytes - backbone.POOL_BYTES + 1, window.nbytes, window.nbytes + 1):
         with pytest.raises(MemoryError), SramBinding(worker) as batch:
             backbone._allocate(batch, model(size))
+
+
+def test_reuse_orders_local_blocks_and_joins_remote_readers():
+    from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.test_l0_l39 import audit_reuse  # noqa: PLC0415
+
+    slot = dict(core=0, address=4096, offset=0, reserved=2048)
+    values = [dict(slot, first_task=0, last_task=2), dict(slot, first_task=3, last_task=4)]
+    # Reader 1 retires on Core 0 before reuse. Reader 2 runs on another Core.
+    bindings = [
+        dict(task=t, blocks=[dict(core=core, views=[dict(base=4096)])]) for t, core in enumerate([0, 0, 1, 0, 0])
+    ]
+    rows = [[dict(task=t, block=0, tick=t) for t in (0, 1, 3, 4)], [dict(task=2, block=0, tick=2)]]
+    waits = [[], [0], [0], [2], [3]]
+    calendar = dict(cores=rows, waits=waits, bindings=bindings)
+    audit_reuse(values, calendar)
+    # An earlier tick on Core 1 does not guarantee completion of its read.
+    waits[3] = []
+    with pytest.raises(AssertionError, match="reuses SRAM"):
+        audit_reuse(values, calendar)
+    waits[3] = [2]
+    rows[0][1], rows[0][2] = rows[0][2], rows[0][1]
+    with pytest.raises(AssertionError, match="reuses SRAM"):
+        audit_reuse(values, calendar)

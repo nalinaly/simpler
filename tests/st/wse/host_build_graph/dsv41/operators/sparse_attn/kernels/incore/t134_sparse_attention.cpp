@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include "../../../../common/communication/phase.h"
 #include "../../../../kernels/incore/kernel.h"
 #include <wse/pipe_sync.h>
 
@@ -257,62 +258,8 @@ void sparse_attn_partial_matmul(
     using itNum = pto::global_iterator<gmNum, tileO>;
     itNum num_iter(out_num);
 
-    alignas(128) float mask[kKeysPerBlock];
-    alignas(128) float reduce_stage[kHeads * kKeysPerBlock] = {};
-    gmScore gReduce(reduce_stage);
-    itQ gIterQ(q);
-
     const unsigned pe = get_pe_id();
-    if (count < 0 || count > kKeysPerBlock) __builtin_trap();
-    unsigned active_shards = 0;
-    int valid_count = 0, extent = 0;
-    for (int slot = 0; slot < kKeysPerBlock; ++slot) {
-        mask[slot] = mask_row ? mask_row[slot] : (slot < count ? 0.0f : -__builtin_inff());
-        if (mask[slot] == 0.0f) {
-            ++valid_count;
-            extent = slot + 1;
-            active_shards |= 1u << (slot / KVShard::Rows);
-        }
-    }
-    KVPanel kv[kDimBlocks];
-    if (!(active_shards & (1u << pe))) {
-        LocalKV zero;
-        pto::TEXPANDS(zero, BF(0));
-        for (auto &panel : kv)
-            panel = assemble_panel(zero, pe);
-    } else {
-        const int stride = mode == 0 ? kWindowRecord : kCacheRecord;
-        const auto offsets = row_offsets(positions, pe * KVShard::Rows, count, mode == 2, stride);
-        if (mode == 0) decode_panels<F8, HeadDim>(kv, window_pool, offsets, pe);
-        else decode_panels<F4, HeadDim>(kv, cache_pool, offsets, pe);
-    }
-
-    Scores scores;
-    if (mode == 0 || HeadDim != 512) {
-        // Shared B stores [keys,dims]. The cooperative dot consumes it as [dims,keys].
-        pto::TEXPANDS(scores, 0.0f);
-        tileQShared tq;
-#pragma clang loop unroll(full)
-        for (int dim_block = 0; dim_block < kDimBlocks; ++dim_block) {
-            auto gq = gIterQ(0, dim_block);
-            pto::TLOAD<1>(tq, gq);
-            // Accumulate panels separately to keep each K16 rounding boundary.
-            Scores panel;
-            pto::TMATMUL(panel, tq, kv[dim_block]);
-            pto::TADD(scores, scores, panel);
-        }
-    } else {
-        cache_scores(reduce_stage, q + pe * kHeads * HeadDim, kv, count);
-        pto::TLOAD(scores, gReduce);
-    }
-    pto::TMULS(scores, scores, 1.0f / 22.627416997969522f);  // 1/sqrt(512)
-    pto::global_tensor<float, pto::RowMajor<1, kKeysPerBlock>> maskView(mask);
-    pto::VecTileM16<float, 1, kKeysPerBlock> maskTile;
-#ifndef DSV41_C2_REUSE_MLA
-    pto::TLOAD(maskTile, maskView);
-    pto::TCOLEXPANDADD(scores, scores, maskTile);
-#endif
-
+    const dsv41::Phase phase(groups[pe].args[sparse_attn_layout::REDUCTION_ID]);
     // Each PE owns eight real heads. Publish one 32-head vector per rank;
     // PE0 exchanges 128 B/rank via wse::allgather (Max) and Root-first wse::gather (Mass).
     auto gather_stats = [&](bool maximum) {
@@ -331,21 +278,94 @@ void sparse_attn_partial_matmul(
         pipe_sync();
         tg.group.sync();
     };
+    if (phase.id == 3 || phase.id == 5) {
+        gather_stats(phase.id == 3);
+        return;
+    }
+    alignas(128) float mask[kKeysPerBlock];
+    alignas(128) float reduce_stage[kHeads * kKeysPerBlock] = {};
+    gmScore gReduce(reduce_stage);
+    itQ gIterQ(q);
+
+    if (count < 0 || count > kKeysPerBlock) __builtin_trap();
+    unsigned active_shards = 0;
+    int valid_count = 0, extent = 0;
+    for (int slot = 0; slot < kKeysPerBlock; ++slot) {
+        mask[slot] = mask_row ? mask_row[slot] : (slot < count ? 0.0f : -__builtin_inff());
+        if (mask[slot] == 0.0f) {
+            ++valid_count;
+            extent = slot + 1;
+            active_shards |= 1u << (slot / KVShard::Rows);
+        }
+    }
+    KVPanel kv[kDimBlocks];
+    if (phase(2) || phase(4)) {
+        if (!(active_shards & (1u << pe))) {
+            LocalKV zero;
+            pto::TEXPANDS(zero, BF(0));
+            for (auto &panel : kv)
+                panel = assemble_panel(zero, pe);
+        } else {
+            const int stride = mode == 0 ? kWindowRecord : kCacheRecord;
+            const auto offsets = row_offsets(positions, pe * KVShard::Rows, count, mode == 2, stride);
+            if (mode == 0) decode_panels<F8, HeadDim>(kv, window_pool, offsets, pe);
+            else decode_panels<F4, HeadDim>(kv, cache_pool, offsets, pe);
+        }
+    }
+    // Each PE can reuse its consumed query slice for the FP32 logits. Decode
+    // the cache again for PV after the maximum has been replicated.
+    constexpr unsigned pitch = kHeads * HeadDim * sizeof(BF);
+    static_assert(kHeads * kKeysPerBlock * sizeof(float) <= pitch);
+    gmScore saved(reinterpret_cast<float *>(groups[pe].workspace + sparse_attn_layout::QUERY + pe * pitch));
+    Scores scores;
+    if (phase(2)) {
+        if (mode == 0 || HeadDim != 512) {
+            // Shared B stores [keys,dims]. The cooperative dot consumes it as [dims,keys].
+            pto::TEXPANDS(scores, 0.0f);
+            tileQShared tq;
+#pragma clang loop unroll(full)
+            for (int dim_block = 0; dim_block < kDimBlocks; ++dim_block) {
+                auto gq = gIterQ(0, dim_block);
+                pto::TLOAD<1>(tq, gq);
+                // Accumulate panels separately to keep each K16 rounding boundary.
+                Scores panel;
+                pto::TMATMUL(panel, tq, kv[dim_block]);
+                pto::TADD(scores, scores, panel);
+            }
+        } else {
+            cache_scores(reduce_stage, q + pe * kHeads * HeadDim, kv, count);
+            pto::TLOAD(scores, gReduce);
+        }
+        pto::TMULS(scores, scores, 1.0f / 22.627416997969522f);  // 1/sqrt(512)
+        pto::global_tensor<float, pto::RowMajor<1, kKeysPerBlock>> maskView(mask);
+        pto::VecTileM16<float, 1, kKeysPerBlock> maskTile;
+#ifndef DSV41_C2_REUSE_MLA
+        pto::TLOAD(maskTile, maskView);
+        pto::TCOLEXPANDADD(scores, scores, maskTile);
+#endif
+
+        tileReduce reduce;
+        // A5 includes padded zeros in partial tile peaks, but never in the mass.
+        pto::TROWMAX(reduce, scores);
+#ifdef DSV41_C2_REUSE_MLA
+        pto::TLOAD(maskTile, maskView);
+        pto::TCOLEXPANDADD(scores, scores, maskTile);
+#endif
+        pto::TSTORE(gReduce, reduce);
+        for (unsigned r = 0; r < 8; ++r)
+            local_stat[8 * pe + r] = valid_count ? reduce_stage[r * kKeysPerBlock] : -__builtin_inff();
+        if (phase.id) {
+            pto::TSTORE(saved, scores);
+            pipe_sync();
+            return;
+        }
+        gather_stats(true);
+    }
     auto load_rank_stats = [&](HeadStats &values, unsigned rank) {
         gmHeadStats source(all_stats + 32 * rank + 8 * pe);
         pto::TLOAD(values, source);
     };
-    tileReduce reduce;
-    // A5 includes padded zeros in partial tile peaks, but never in the mass.
-    pto::TROWMAX(reduce, scores);
-#ifdef DSV41_C2_REUSE_MLA
-    pto::TLOAD(maskTile, maskView);
-    pto::TCOLEXPANDADD(scores, scores, maskTile);
-#endif
-    pto::TSTORE(gReduce, reduce);
-    for (unsigned r = 0; r < 8; ++r)
-        local_stat[8 * pe + r] = valid_count ? reduce_stage[r * kKeysPerBlock] : -__builtin_inff();
-    gather_stats(true);
+    if (phase.id == 4) pto::TLOAD(scores, saved);
     // SWA distributes one logical tile across all five ranks.
     constexpr unsigned kRanks = 5;
     alignas(128) float peak[kHeads] = {};
@@ -368,15 +388,17 @@ void sparse_attn_partial_matmul(
             pto::TSTORE(prefix_mem, maximum);
         }
     }
-    tileMax peak_tile;
-    gmRow peak_mem(peak);
-    pto::TLOAD(peak_tile, peak_mem);
-    pto::TROWEXPANDSUB(scores, scores, peak_tile);
-    pto::TEXP(scores, scores);
-    if (valid_count == extent) dense_masses(local_stat + 8 * pe, scores, valid_count);
-    else sparse_masses(local_stat + 8 * pe, scores, reduce_stage, mask, extent);
-    gather_stats(false);
-    if (groups[pe].rank == root) {
+    if (phase(4)) {
+        tileMax peak_tile;
+        gmRow peak_mem(peak);
+        pto::TLOAD(peak_tile, peak_mem);
+        pto::TROWEXPANDSUB(scores, scores, peak_tile);
+        pto::TEXP(scores, scores);
+        if (valid_count == extent) dense_masses(local_stat + 8 * pe, scores, valid_count);
+        else sparse_masses(local_stat + 8 * pe, scores, reduce_stage, mask, extent);
+        if (!phase.id) gather_stats(false);
+    }
+    if (phase(6) && groups[pe].rank == root) {
         HeadStats denominator;
         if (split_window) {
             HeadStats delta;
@@ -402,6 +424,7 @@ void sparse_attn_partial_matmul(
         gmHeadStats result(all_stats + 8 * pe);
         pto::TSTORE(result, denominator);
     }
+    if (!phase(4)) return;
     tileP probability;
     pto::TCVT(probability, scores);
 #pragma clang loop unroll(full)
@@ -428,18 +451,22 @@ static void merge_sparse_attn(
     const unsigned pe = get_pe_id();
     const auto &tg = groups[pe];
     const auto &table = tg.table;
+    const dsv41::Phase phase(tg.args[sparse_attn_layout::REDUCTION_ID]);
     // Publish PV completion before reusing the relay rows.
-    if (pe == 0) wse::allgather(tg.args, table.sync.group, table.sync.buffers, 4u);
-    pipe_sync();
-    tg.block.sync();
-
+    if (phase(7)) {
+        if (pe == 0) wse::allgather(tg.args, table.sync.group, table.sync.buffers, 4u);
+        pipe_sync();
+        tg.block.sync();
+    }
     for (unsigned rd = 0; rd < 8; ++rd) {
         const unsigned first = 4 * rd;
-        if (pe == 0)
-            wse::gather(tg.args, table.output[rd].group, table.output[rd].buffers, sparse_attn_layout::ROUND_BYTES);
-        pipe_sync();
-        tg.group.sync();
-        if (tg.rank == root) {
+        if (phase(7 + 2 * rd)) {
+            if (pe == 0)
+                wse::gather(tg.args, table.output[rd].group, table.output[rd].buffers, sparse_attn_layout::ROUND_BYTES);
+            pipe_sync();
+            tg.group.sync();
+        }
+        if (phase(8 + 2 * rd) && tg.rank == root) {
             Vec denominator;
             pto::TEXPANDS(denominator, all_stats[first + pe]);
             for (unsigned k = 0; k < 512; k += 32) {
@@ -461,7 +488,8 @@ static void merge_sparse_attn(
                 pto::TSTORE(dest, result);
             }
         }
-        if (rd + 1 < 8) {
+        // In split mode the next gather depends on this round's root consumption.
+        if (!phase.id && rd + 1 < 8) {
             pipe_sync();
             tg.group.sync();
             if (pe == 0) {
@@ -482,7 +510,8 @@ static void execute(
     sparse_attn_op::ThreadGroups *groups
 ) {
     const unsigned pe = get_pe_id();
-    if (query_src) {
+    const dsv41::Phase phase(groups[pe].args[sparse_attn_layout::REDUCTION_ID]);
+    if (phase(2) && query_src) {
         // Expand the compact query in local SRAM.
         const uint64_t a = 8192ull * pe / 4, b = 8192ull * (pe + 1) / 4;
         for (unsigned group = 0; group < 4; ++group) {
@@ -495,13 +524,15 @@ static void execute(
         groups[pe].block.sync();
     }
     auto *local_stat = reinterpret_cast<float *>(groups[pe].workspace + sparse_attn_layout::STAT_SRC);
-    sparse_attn_op::sparse_attn_partial_matmul<BF, 512>(
-        local_stat, all_stats, partial_o + 16 * pe * 512, query, window_pool, cache_pool, positions, count, mode, sink,
-        groups, root, mask_row, split_window
-    );
-    pipe_sync();
-    groups[pe].block.sync();
-    merge_sparse_attn(all_stats, gathered_o, output, root, split_window, groups);
+    if (phase.id <= 6) {
+        sparse_attn_op::sparse_attn_partial_matmul<BF, 512>(
+            local_stat, all_stats, partial_o + 16 * pe * 512, query, window_pool, cache_pool, positions, count, mode,
+            sink, groups, root, mask_row, split_window
+        );
+        pipe_sync();
+        groups[pe].block.sync();
+    }
+    if (!phase.id || phase.id >= 7) merge_sparse_attn(all_stats, gathered_o, output, root, split_window, groups);
     pipe_sync();
 }
 
@@ -582,8 +613,10 @@ unsigned deliver_cache(
 
 static void execute_sparse_attn_native(int64_t *args) {
     using namespace sparse_attn_layout;
+    const dsv41::Phase phase(args[REDUCTION_ID]);
     const uint64_t flags = args[BLOCK_FLAGS];
     if (flags & 2u) {
+        if (!phase(1)) return;
         if (!get_pe_id(args)) {
             const uint32_t core = (flags >> 16) & 255;
             const unsigned count = (flags >> 8) & 255;
@@ -637,7 +670,7 @@ static void execute_sparse_attn_native(int64_t *args) {
         {args, block, barrier, tables, workspace, rank},
         {args, block, barrier, tables, workspace, rank}
     };
-    if (!pe) {
+    if (phase(1) && !pe) {
         const auto &ext = *reinterpret_cast<const ExtRecvTable *>(workspace + DELIVERY_EXT_INFO);
         for (unsigned i = 0; i < ext.count; ++i) {
             const auto &e = ext.entries[i];
@@ -662,7 +695,9 @@ static void execute_sparse_attn_native(int64_t *args) {
     unsigned count = meta[5];
     const bool swa = !meta[2];
     const bool dynamic = meta[7] == 2 && rank && count;
-    if (rank && !swa) count = deliver_cache(args, meta, tables.pair, cache, rank, pe, block);
+    if (phase(1) && rank && !swa) count = deliver_cache(args, meta, tables.pair, cache, rank, pe, block);
+    else if (dynamic) count = *sparse_tensor<uint32_t>(args[3]);
+    if (phase.id == 1) return;
     // Every sink slice carries only the PE rows that read it.
     auto *sink = sparse_tensor<float>(args[SINK]);
     if (relay)
@@ -707,7 +742,7 @@ static void execute_sparse_attn_native(int64_t *args) {
                  nullptr,
         cache, 0, dynamic ? nullptr : sparse_tensor<float>(args[3]), swa && !meta[4], groups
     );
-    publication.sync();
+    if (phase(22)) publication.sync();
 }
 
 extern "C" void execute_sparse_attn(int64_t *args) {

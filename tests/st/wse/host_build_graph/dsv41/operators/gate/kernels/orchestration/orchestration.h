@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include "../../../../common/communication/phases.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -157,7 +158,7 @@ inline void orchestrate(const Groups &graph, const Fields &f) {
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
     invocation.launch_spec.set_require_sync_start(true);
-    rt_submit_wse_task(kernel_id(f.c2_gate), invocation, launch);
+    phases::submit(238, kernel_id(f.c2_gate), invocation, launch, 2);
     if (rt_is_fatal()) throw std::runtime_error("Gate submission failed");
 }
 

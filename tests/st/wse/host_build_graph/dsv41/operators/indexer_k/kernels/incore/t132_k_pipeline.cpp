@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include "../../../../common/communication/phase.h"
 #include <algorithm>
 #include <array>
 #include "kernel.h"
@@ -30,6 +31,7 @@ void pipeline(int64_t *args) {
     constexpr int Offset = Cache ? 12 : 4;
     operator_linx::invoke(args, [&] {
         const auto *params = args + Offset;
+        const dsv41::Phase phase(params[0]);
         const unsigned pe = get_pe_id(), rank = params[0], owner = Full ? 0 : params[4], rows = params[2],
                        mode = params[3];
         auto block = wse::init_block_group(args);
@@ -43,18 +45,22 @@ void pipeline(int64_t *args) {
         auto *comm = !Cache && rank != owner ? address<uint8_t>(args[3]) : base + layout.comm;
         pipe_sync();
         group.sync();
-        dsv41_li_frontend::wk_partial<64>(
-            partial, Full ? reinterpret_cast<__bf16 *>(address<uint8_t>(args[1])) : address<__bf16>(args[1]),
-            reinterpret_cast<__bf16 *>(weights), 0, 128, 64, 128
-        );
-        pipe_sync();
-        block.sync();
-        if (pe == 0) {
-            wse::gather(args, coll.gather.group, coll.gather.buffers, rows * 512u);
+        if (phase(1)) {
+            dsv41_li_frontend::wk_partial<64>(
+                partial, Full ? reinterpret_cast<__bf16 *>(address<uint8_t>(args[1])) : address<__bf16>(args[1]),
+                reinterpret_cast<__bf16 *>(weights), 0, 128, 64, 128
+            );
+            pipe_sync();
+            block.sync();
         }
-        pipe_sync();
-        block.sync();
-        if (rank == owner) {
+        if (phase(2)) {
+            if (pe == 0) {
+                wse::gather(args, coll.gather.group, coll.gather.buffers, rows * 512u);
+            }
+            pipe_sync();
+            block.sync();
+        }
+        if (phase(3) && rank == owner) {
             // Gather places the owner first. Restore logical rank order before FP32 addition.
             for (unsigned row = 0; row < rows; ++row) {
                 using Mem = pto::global_tensor<float, pto::RowMajor<32, 1>>;
@@ -96,20 +102,22 @@ void pipeline(int64_t *args) {
             pipe_sync();
             block.sync();
         }
-        if constexpr (Cache) {
-            if (pe == 0) {
-                wse::broadcast(args, coll.bcast.group, coll.bcast.buffers, rows * 68u);
-            }
-            pipe_sync();
-            block.sync();
-            // A local rendezvous marks the delayed replica in the synchronization trace.
-            if (rank == 7 && params[Full ? 7 : 5]) {
-                for (int64_t i = 0; i < params[Full ? 7 : 5]; ++i)
-                    pipe_sync();
+        if (phase(4)) {
+            if constexpr (Cache) {
+                if (pe == 0) {
+                    wse::broadcast(args, coll.bcast.group, coll.bcast.buffers, rows * 68u);
+                }
+                pipe_sync();
                 block.sync();
+                // A local rendezvous marks the delayed replica in the synchronization trace.
+                if (rank == 7 && params[Full ? 7 : 5]) {
+                    for (int64_t i = 0; i < params[Full ? 7 : 5]; ++i)
+                        pipe_sync();
+                    block.sync();
+                }
+                dsv41::indexer_k::write_records(records, args + 4, rows, pe);
+                pipe_sync();
             }
-            dsv41::indexer_k::write_records(records, args + 4, rows, pe);
-            pipe_sync();
         }
     });
 }

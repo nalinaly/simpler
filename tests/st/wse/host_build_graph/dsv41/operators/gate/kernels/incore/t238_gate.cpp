@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include "../../../../common/communication/phase.h"
 #include "tensor.h"
 #include "intrinsic.h"
 #include <wse/collective.h>
@@ -195,6 +196,7 @@ extern "C" void kernel_entry(int64_t *args) {
     const unsigned tensors = 9 + keep;
     const unsigned cap = args[tensors], external = args[tensors + 1], ids = args[tensors + 4], pe = get_pe_id();
 
+    const dsv41::Phase phase(args[tensors + 2]);
     const uint64_t word = args[tensors + 3];
     const unsigned score = (word >> 8) & 127, slot = (word >> 16) & 7, lane = (word >> 19) & 127;
     const unsigned n = field_count(score, slot, lane, keep);
@@ -342,30 +344,37 @@ extern "C" void kernel_entry(int64_t *args) {
         auto dispatch = wse::init_group(args, ids >> 3);
         pipe_sync();
         dispatch.sync();
-        transfer_input();
+        if (phase(1)) transfer_input();
         if (score < 80) {
             auto barrier = wse::init_group(args, ids & 7);
             pipe_sync();
             barrier.sync();
-            auto *scores = reinterpret_cast<float *>(work_at(l.scores));
-            gate_math::gate_partial<384>(
-                score, pe, reinterpret_cast<__bf16 *>(x), reinterpret_cast<__bf16 *>(weight), scores
-            );
-            pipe_sync();
-            barrier.sync();
-            if (!pe) {
-                const auto *group_tbl = reinterpret_cast<const wse::CollectiveGroup<80> *>(work_at(l.collective_table));
-                const auto *bufs = reinterpret_cast<const std::array<wse::CollectiveBuffer, 80> *>(group_tbl + 1);
-                wse::allreduce<float>(args, *group_tbl, *bufs, 12288, wse::ReduceOp::SUM);
+            if (phase(2)) {
+                auto *scores = reinterpret_cast<float *>(work_at(l.scores));
+                gate_math::gate_partial<384>(
+                    score, pe, reinterpret_cast<__bf16 *>(x), reinterpret_cast<__bf16 *>(weight), scores
+                );
+                pipe_sync();
+                barrier.sync();
             }
-            pipe_sync();
-            barrier.sync();
-            gate_select(
-                score, pe, reinterpret_cast<float *>(work_at(l.reduced)),
-                reinterpret_cast<float *>(score < 8 ? weight + 49152 : nullptr),
-                reinterpret_cast<Selection *>(selection),
-                reinterpret_cast<gate_math::RadixScratch *>(score < 8 ? work_at(l.scratch) : nullptr)
-            );
+            if (phase(3)) {
+                if (!pe) {
+                    const auto *group_tbl =
+                        reinterpret_cast<const wse::CollectiveGroup<80> *>(work_at(l.collective_table));
+                    const auto *bufs = reinterpret_cast<const std::array<wse::CollectiveBuffer, 80> *>(group_tbl + 1);
+                    wse::allreduce<float>(args, *group_tbl, *bufs, 12288, wse::ReduceOp::SUM);
+                }
+                pipe_sync();
+                barrier.sync();
+            }
+            if (phase(4)) {
+                gate_select(
+                    score, pe, reinterpret_cast<float *>(work_at(l.reduced)),
+                    reinterpret_cast<float *>(score < 8 ? weight + 49152 : nullptr),
+                    reinterpret_cast<Selection *>(selection),
+                    reinterpret_cast<gate_math::RadixScratch *>(score < 8 ? work_at(l.scratch) : nullptr)
+                );
+            }
         }
         pipe_sync();
         dispatch.sync();
@@ -374,8 +383,8 @@ extern "C" void kernel_entry(int64_t *args) {
         auto *count = reinterpret_cast<uint64_t *>(meta[0] ? s + cap * 160 : q);
         auto *map = slot ? reinterpret_cast<Origin *>(count + 1) : nullptr;
         auto *full = reinterpret_cast<__bf16 *>(slot == 4 || routed ? work_at(l.full) : nullptr);
-        transfer_collect();
-        if (meta[0] && meta[0] != 4 && !meta[1]) {
+        if (phase(5)) transfer_collect();
+        if (phase(6) && meta[0] && meta[0] != 4 && !meta[1]) {
             if (!pe)
                 gate_route(
                     cap, meta, reinterpret_cast<Selection *>(selected), map, reinterpret_cast<Pair *>(pair),
@@ -391,8 +400,8 @@ extern "C" void kernel_entry(int64_t *args) {
         }
         pipe_sync();
         dispatch.sync();
-        transfer_dispatch();
-        if (meta[0] == 4) {
+        if (phase(7)) transfer_dispatch();
+        if (phase(8) && meta[0] == 4) {
             pack_shared_input(pe, meta, count, map, full, q, s);
         }
     });

@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include "../../../../common/communication/phases.h"
 #include "orchestration_api.h"
 #include <functional>
 #include <tuple>
@@ -387,7 +388,7 @@ inline void submit_hc(const Groups &graph, const Inputs &in) {
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
     invocation.launch_spec.set_require_sync_start(true);
-    rt_submit_wse_task(234, invocation, launch);
+    phases::submit(234, 234, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("tail submission failed");
 }
 

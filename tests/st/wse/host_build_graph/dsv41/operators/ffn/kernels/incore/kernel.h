@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include "../../../../common/communication/phase.h"
 #include "../../../../kernels/incore/kernel.h"
 #include <pto/pto-inst.hpp>
 
@@ -329,6 +330,7 @@ static void pack_local(const Expert &e, unsigned width, unsigned capacity) {
 
 template <bool Compensated>
 void ffn_entry(int64_t *args) {
+    const dsv41::Phase execute(args[6]);
     const unsigned capacity = args[6], pe = get_pe_id(), slot = args[8] >> 8, b = args[10];
     const bool keep = args[7], root = b % 30 == 0;
     const auto bytes = [&](unsigned index) {
@@ -375,9 +377,11 @@ void ffn_entry(int64_t *args) {
             }
             wse::alltoallv(args, hdr.group, sends, count, recv);
         };
-        if (!pe) run_a2a(plan_base + 64, 0, 0);
-        pipe_sync();
-        phase.sync();
+        if (execute(1)) {
+            if (!pe) run_a2a(plan_base + 64, 0, 0);
+            pipe_sync();
+            phase.sync();
+        }
         const uint64_t *counts[4]{};
         unsigned count_index = 0;
         for (unsigned i = 0; i < 4; ++i) {
@@ -496,7 +500,7 @@ void ffn_entry(int64_t *args) {
             pipe_sync();
             wse::init_block_group(args).sync();
         };
-        if (slot) {
+        if (execute(2) && slot) {
             auto *q = dispatch;
             up::project_activate_quantize<Compensated>(
                 reinterpret_cast<F8 *>(q), reinterpret_cast<E8 *>(q + capacity * 5120), weights,
@@ -507,7 +511,7 @@ void ffn_entry(int64_t *args) {
         }
         pipe_sync();
         phase.sync();
-        exchange_rows(false);
+        if (execute(3)) exchange_rows(false);
         down::Expert experts[4]{};
         for (unsigned i = 0; i < 4; ++i) {
             if (!layout.q[i]) continue;
@@ -521,18 +525,19 @@ void ffn_entry(int64_t *args) {
             e.w = down_weights + (i % 3) * 78336;
             e.ws = reinterpret_cast<E8 *>(down_weights + (i % 3) * 78336 + (i == 3 ? 294912 : 73728));
             e.local = reinterpret_cast<BF *>(keep ? local + (i % 3) * 2048 : at(layout.local[i]));
-            if (rows < capacity) {
+            if (execute(4) && rows < capacity) {
                 peer::zero_bytes(at(layout.q[i]) + rows * 2304, (capacity - rows) * 2304, pe);
                 peer::zero_bytes(at(layout.s[i]) + rows * 72, (capacity - rows) * 72, pe);
             }
         }
         pipe_sync();
         phase.sync();
-        down::project_entry(experts, pe, capacity);
+        if (execute(4)) down::project_entry(experts, pe, capacity);
         pipe_sync();
         phase.sync();
-        exchange_rows(true);
+        if (execute(5)) exchange_rows(true);
         phase.sync();
+        if (!execute(6)) return;
         for (unsigned i = 0; i < 4; ++i) {
             if (b == 30 * i) {
                 const unsigned rows = *counts[i];

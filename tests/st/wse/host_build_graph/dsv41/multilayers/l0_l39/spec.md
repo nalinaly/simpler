@@ -67,6 +67,43 @@ The private KV page map of each reader is deliberately reversed. Both
 the native reader and the CPU reference must use the producer's mapping
 with its pool, including when a rescan replaces the selection.
 
+## Communication modes
+
+`deploy(..., communication="incore")` runs the original registered kernels.
+Use `communication="task"` for the explicit collective sequences in
+`common/communication/stages.h`. With `communication="distensor"` the same
+file declares the data layouts before and after each local computation.
+The DDF layout checker inserts the required conversions. For example,
+K18 produces a partial projection and consumes a replica, which requires
+an AllReduce. All modes retain the per-family kernel IDs and the same
+external tensor layout.
+
+The DistTensor `lowering` option accepts `"fused"` (default), `"split"`,
+or `"stream"`. Fused runs one native invocation per operator. Existing
+delivery kernels such as K216 remain separate. Split submits one ordinary
+WSE task per phase. Stream uses split boundaries here because these
+collectives consume a complete Core contribution before reducing it.
+
+Each split task reuses the operator's typed block arguments and the
+registered kernel entry. One byte in a control scalar selects its phase.
+The scratch tensor carries intermediate results between tasks. The runtime
+retains all operand views through their final binding. The sender calls
+and the local waits still belong to the native collective implementation.
+
+- K104 uses its retired lookup packet for the rounded value across the
+  statistics reduction.
+- K134 saves FP32 logits in the consumed query slice. Eight rounds each
+  gather four heads and consume that landing before the next round.
+  This keeps the 40 KiB sparse attention gather buffer unchanged.
+- K138 splits request, local scoring, gather, merge, return and replication
+  for the resident model and the 640-position generation probe. Standalone
+  scans requiring multiple panels per stripe keep the native panel loop.
+
+The `test_backbone` and `test_selection_generations` cases accept the
+pytest IDs `incore`, `task`, `distensor-split`, `distensor-fused` and
+`distensor-stream`. Use the same fixture generation and profile when
+comparing `layers.jsonl` across runs.
+
 ## Boundaries and lifetime
 
 | Field | Layout | Lifetime |
@@ -145,18 +182,19 @@ different records for every token. It resolves L36 IDs through the L20 page
 table and compares all 512 records from both halves of L37 against the
 actual L20 GM pool. The short-history graph still runs all forty layers.
 
-Run from the checkout root with the project environment active. Leave
-`DSV41_PROFILE` unset or provide the matching 160 MiB profile.
+Run one mode from the checkout root with the project environment active.
+Leave `DSV41_PROFILE` unset or provide the matching 160 MiB profile. For
+parallel comparisons choose distinct `DSV41_MULTI_WORK` directories.
 
 ```bash
-python -m pytest tests/st/wse/host_build_graph/dsv41/cases/multilayers/l0_l39 \
+python -m pytest 'tests/st/wse/host_build_graph/dsv41/cases/multilayers/l0_l39/test_l0_l39.py::test_backbone[task]' \
   --platform wsesim --manual include --runtime host_build_graph --device 0 \
   --max-parallel 1 --require-pto-isa --pto-session-timeout 3900
 ```
 
 The case writes its summary and layer report under the test workspace or `$DSV41_MULTI_WORK/l0_l39/`.
 
-- `summary.json` records the observed Worker submission and live storage. In Device-major order, `cores` lists the bytes
+- `summary.json` records the communication mode, lowering, Worker submission and live storage. In Device-major order, `cores` lists the bytes
   occupied by live reservations on each Core, including allocator padding
   and the runtime reserve. `peak_bytes` and `min_free_bytes` are the maximum
   occupied and minimum total free bytes. Free bytes may be fragmented.

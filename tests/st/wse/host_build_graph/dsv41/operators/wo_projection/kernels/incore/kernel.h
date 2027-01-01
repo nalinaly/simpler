@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include "../../../../common/communication/phase.h"
 #include "../../../../kernels/incore/kernel.h"
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
@@ -230,6 +231,7 @@ static uint8_t *bytes(int64_t arg) {
 
 template <bool Compensated>
 static void wo_entry(int64_t *args) {
+    const dsv41::Phase phase(args[8]);
     const unsigned owner = args[8], projection = args[9], id = args[10], pe = get_pe_id();
     const uint64_t word = static_cast<uint64_t>(args[11]);
     const bool has_exchange = (word & 1u) != 0;
@@ -250,7 +252,7 @@ static void wo_entry(int64_t *args) {
         }
     };
     if (owner == 80) {
-        if (!pe && in_send_count) push_in_sends();
+        if (phase(1) && !pe && in_send_count) push_in_sends();
         return;
     }
     auto *arena = bytes(args[0]);
@@ -259,7 +261,7 @@ static void wo_entry(int64_t *args) {
     auto barrier = wse::init_group(args, id);
     operator_linx::invoke(args, [&] {
         const bool transfer = size > layout::PartialBytes;
-        if (has_exchange) {
+        if (phase(1) && has_exchange) {
             pipe_sync();
             barrier.sync();
             if (!pe) {
@@ -276,78 +278,86 @@ static void wo_entry(int64_t *args) {
             pipe_sync();
             barrier.sync();
         }
-        if (projection < 64) {
-            project<Compensated>(
-                pe, reinterpret_cast<__fp8_e4m3 *>(transfer ? arena + layout::PartialBytes : bytes(args[1])),
-                reinterpret_cast<__fp8_e8m0 *>(transfer ? arena + layout::PartialBytes + 32768 : bytes(args[2])),
-                reinterpret_cast<__fp8_e4m3 *>(bytes(args[3])), reinterpret_cast<__fp8_e8m0 *>(bytes(args[4])),
-                reinterpret_cast<__fp8_e4m3 *>(bytes(args[5])), reinterpret_cast<__fp8_e8m0 *>(bytes(args[6])),
-                reinterpret_cast<float *>(arena)
-            );
-        }
-        pipe_sync();
-        barrier.sync();
-        if (!pe) {
-            struct OutHeader {
-                uint32_t send_count;
-                wse::AllToAllVReceive recv;
-                wse::CollectiveGroup<80> group;
-            };
+        if (phase(2)) {
             if (projection < 64) {
-                const auto *plan = ws + layout::OutputPlan + 64;
-                const auto &hdr = *reinterpret_cast<const OutHeader *>(plan);
-                const auto *sends = reinterpret_cast<const wse::AllToAllVSend *>(plan + sizeof(OutHeader));
-                wse::alltoallv(args, hdr.group, sends, hdr.send_count, hdr.recv);
-            } else {
-                const auto *header = bytes(args[1]);
-                const auto &group = *reinterpret_cast<const wse::CollectiveGroup<80> *>(bytes(args[2]));
-                const auto &recv = *reinterpret_cast<const wse::AllToAllVReceive *>(header + offsetof(OutHeader, recv));
-                wse::alltoallv(args, group, nullptr, *reinterpret_cast<const uint32_t *>(header), recv);
+                project<Compensated>(
+                    pe, reinterpret_cast<__fp8_e4m3 *>(transfer ? arena + layout::PartialBytes : bytes(args[1])),
+                    reinterpret_cast<__fp8_e8m0 *>(transfer ? arena + layout::PartialBytes + 32768 : bytes(args[2])),
+                    reinterpret_cast<__fp8_e4m3 *>(bytes(args[3])), reinterpret_cast<__fp8_e8m0 *>(bytes(args[4])),
+                    reinterpret_cast<__fp8_e4m3 *>(bytes(args[5])), reinterpret_cast<__fp8_e8m0 *>(bytes(args[6])),
+                    reinterpret_cast<float *>(arena)
+                );
             }
+            pipe_sync();
+            barrier.sync();
         }
-        pipe_sync();
-        wse::init_block_group(args).sync();
-        if ((pe >> 1) == (owner & 1)) {
-            using Sum = pto::VecTileM32<float, 32, 32, 8, 32>;
-            using Memory = pto::global_tensor<float, pto::RowMajor<8, 64>>;
-            const unsigned half = 32 * (pe & 1);
-            auto rows = [&](unsigned r) {
-                auto *base = projection < 64 ? ws + layout::Rows + r * 2048 : bytes(args[3 + r / 16]) + (r % 16) * 2048;
-                return reinterpret_cast<float *>(base) + half;
-            };
-            Sum total, correction;
-            Memory first(rows(0));
-            pto::TLOAD(total, first);
-            if constexpr (Compensated) pto::TEXPANDS(correction, 0.0f);
-            for (unsigned r = 1; r < 64; ++r) {
-                Sum next;
-                Memory value(rows(r));
-                pto::TLOAD(next, value);
-                if constexpr (Compensated) {
-                    Sum result, panel_hi, sum_hi, sum_lo, panel_lo, error;
-                    pto::TADD(result, total, next);
-                    pto::TSUB(panel_hi, result, total);
-                    pto::TSUB(sum_hi, result, panel_hi);
-                    pto::TSUB(sum_lo, total, sum_hi);
-                    pto::TSUB(panel_lo, next, panel_hi);
-                    pto::TADD(error, sum_lo, panel_lo);
-                    pto::TADD(correction, correction, error);
-                    total = result;
+        if (phase(3)) {
+            if (!pe) {
+                struct OutHeader {
+                    uint32_t send_count;
+                    wse::AllToAllVReceive recv;
+                    wse::CollectiveGroup<80> group;
+                };
+                if (projection < 64) {
+                    const auto *plan = ws + layout::OutputPlan + 64;
+                    const auto &hdr = *reinterpret_cast<const OutHeader *>(plan);
+                    const auto *sends = reinterpret_cast<const wse::AllToAllVSend *>(plan + sizeof(OutHeader));
+                    wse::alltoallv(args, hdr.group, sends, hdr.send_count, hdr.recv);
                 } else {
-                    pto::TADD(total, total, next);
+                    const auto *header = bytes(args[1]);
+                    const auto &group = *reinterpret_cast<const wse::CollectiveGroup<80> *>(bytes(args[2]));
+                    const auto &recv =
+                        *reinterpret_cast<const wse::AllToAllVReceive *>(header + offsetof(OutHeader, recv));
+                    wse::alltoallv(args, group, nullptr, *reinterpret_cast<const uint32_t *>(header), recv);
                 }
             }
-            if constexpr (Compensated) {
-                Sum combined;
-                pto::TADD(combined, total, correction);
-                total = combined;
+            pipe_sync();
+            wse::init_block_group(args).sync();
+            if ((pe >> 1) == (owner & 1)) {
+                using Sum = pto::VecTileM32<float, 32, 32, 8, 32>;
+                using Memory = pto::global_tensor<float, pto::RowMajor<8, 64>>;
+                const unsigned half = 32 * (pe & 1);
+                auto rows = [&](unsigned r) {
+                    auto *base =
+                        projection < 64 ? ws + layout::Rows + r * 2048 : bytes(args[3 + r / 16]) + (r % 16) * 2048;
+                    return reinterpret_cast<float *>(base) + half;
+                };
+                Sum total, correction;
+                Memory first(rows(0));
+                pto::TLOAD(total, first);
+                if constexpr (Compensated) pto::TEXPANDS(correction, 0.0f);
+                for (unsigned r = 1; r < 64; ++r) {
+                    Sum next;
+                    Memory value(rows(r));
+                    pto::TLOAD(next, value);
+                    if constexpr (Compensated) {
+                        Sum result, panel_hi, sum_hi, sum_lo, panel_lo, error;
+                        pto::TADD(result, total, next);
+                        pto::TSUB(panel_hi, result, total);
+                        pto::TSUB(sum_hi, result, panel_hi);
+                        pto::TSUB(sum_lo, total, sum_hi);
+                        pto::TSUB(panel_lo, next, panel_hi);
+                        pto::TADD(error, sum_lo, panel_lo);
+                        pto::TADD(correction, correction, error);
+                        total = result;
+                    } else {
+                        pto::TADD(total, total, next);
+                    }
+                }
+                if constexpr (Compensated) {
+                    Sum combined;
+                    pto::TADD(combined, total, correction);
+                    total = combined;
+                }
+                pto::VecTileM32<__bf16, 32, 32, 8, 32> rounded;
+                pto::TCVT(rounded, total);
+                pto::global_tensor<__bf16, pto::RowMajor<8, 64>> target(
+                    reinterpret_cast<__bf16 *>(bytes(args[7])) + half
+                );
+                pto::TSTORE(target, rounded);
             }
-            pto::VecTileM32<__bf16, 32, 32, 8, 32> rounded;
-            pto::TCVT(rounded, total);
-            pto::global_tensor<__bf16, pto::RowMajor<8, 64>> target(reinterpret_cast<__bf16 *>(bytes(args[7])) + half);
-            pto::TSTORE(target, rounded);
+            pipe_sync();
+            barrier.sync();
         }
-        pipe_sync();
-        barrier.sync();
     });
 }

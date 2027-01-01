@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include "../../../../common/communication/phases.h"
 #include "orchestration_api.h"
 #include <functional>
 #include <tuple>
@@ -491,7 +492,7 @@ inline void submit_experts(const Groups &graph, const ExpertInputs &f) {
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
     invocation.launch_spec.set_require_sync_start(true);
-    rt_submit_wse_task(kernel_id(f.projection), invocation, launch);
+    phases::submit(244, kernel_id(f.projection), invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("tail submission failed");
 }
 
@@ -827,7 +828,7 @@ inline void submit_combine(const Groups &graph, const ExpertInputs &f, const Act
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
     invocation.launch_spec.set_require_sync_start(true);
-    rt_submit_wse_task(136, invocation, launch);
+    phases::submit(136, 136, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("tail submission failed");
 }
 

@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include "../../../../common/communication/phases.h"
 #include <array>
 #include <functional>
 
@@ -431,7 +432,7 @@ inline void submit_key(
     invocation.launch_spec.set_block_num(8);
     invocation.launch_spec.set_require_sync_start(true);
 
-    rt_submit_wse_task(f.key_kernel, invocation, launch);
+    phases::submit(132, f.key_kernel, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("cache submission failed");
 }
 
@@ -631,7 +632,7 @@ submit_pipeline(const Groups &graph, const ChipTaskArgs &args, unsigned &tensor,
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(blocks.size());
     invocation.launch_spec.set_require_sync_start(true);
-    rt_submit_wse_task(kernel, invocation, launch);
+    phases::submit(132, kernel, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("K pipeline submission failed");
     if (batch) {
         batch->in_place = cache;

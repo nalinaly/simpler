@@ -26,6 +26,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.test_l0_l39 im
     audit_sram,
     chain_fixtures,
     check_capture,
+    execution_modes,
     wse_backbone_profile,
 )
 from tests.st.wse.host_build_graph.dsv41.multilayers.l0_l39 import program
@@ -55,7 +56,8 @@ def _long_history(step, root):
     return inp
 
 
-def test_selection_generations(wse_backbone_worker, st_device_ids, tmp_path):
+@execution_modes
+def test_selection_generations(wse_backbone_worker, st_device_ids, tmp_path, communication, lowering):
     """Use real rescans and inspect the KV records fetched by L37 on both halves of every head."""
     # Include SWA and C2 Full to supply the other branches of the compiled root.
     steps = tuple(schedule()[i] for i in (0, 2, 20, 24, 36, 37))
@@ -65,7 +67,13 @@ def test_selection_generations(wse_backbone_worker, st_device_ids, tmp_path):
     with (
         patch.object(program, "schedule", return_value=steps),
         deploy(
-            worker, samples, device_ids=st_device_ids, build_dir=tmp_path / "build", dispatch_dir=tmp_path / "dispatch"
+            worker,
+            samples,
+            communication=communication,
+            lowering=lowering,
+            device_ids=st_device_ids,
+            build_dir=tmp_path / "build",
+            dispatch_dir=tmp_path / "dispatch",
         ) as model,
     ):
         audit_sram(model, tmp_path / "dispatch")

@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include "../../../../common/communication/phases.h"
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -802,7 +803,9 @@ inline void orchestrate(const Groups &graph, const ScanInputs &in) {
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(scan.launch.block_args.size());
     invocation.launch_spec.set_require_sync_start(true);
-    rt_submit_wse_task(138, invocation, scan.launch);
+    // Longer scans stream multiple panels through a single scratch buffer.
+    if (in.start + 8 > 128 * Stripes) rt_submit_wse_task(138, invocation, scan.launch);
+    else phases::submit(138, 138, invocation, scan.launch);
     if (rt_is_fatal()) throw std::runtime_error("K138 submission failed");
 }
 }  // namespace dsv41::retrieval

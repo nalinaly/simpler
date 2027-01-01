@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include "../../../../common/communication/phases.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -716,7 +717,7 @@ inline void orchestrate(const Groups &graph, const FaInputs &f) {
         launch.group_ids.push_back(pair_base + t);
         graph(pair_base + t, pairs[t], true);
     }
-    rt_submit_wse_task(kernel_id(f.reuse_attention), invocation, launch);
+    phases::submit(134, kernel_id(f.reuse_attention), invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("K134 submission failed");
 }
 

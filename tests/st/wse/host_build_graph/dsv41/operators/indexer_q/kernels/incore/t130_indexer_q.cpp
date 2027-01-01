@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include "../../../../common/communication/phase.h"
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
 #include "intrinsic.h"
@@ -419,9 +420,11 @@ extern "C" void frontend_entry4threads(int64_t *args) {
     using namespace dsv41_frontend;
     using dsv41::indexer_exchange::joined_input;
     operator_linx::invoke(args, [&] {
-        const uint64_t tag = static_cast<uint64_t>(args[QTensorSlots]);
+        const dsv41::Phase phase(args[QTensorSlots], dsv41::Phase::QueryShift);
+        const uint64_t tag = static_cast<uint64_t>(args[QTensorSlots]) & ~dsv41::Phase::mask(dsv41::Phase::QueryShift);
         const unsigned mode = static_cast<unsigned>(tag & 0xffu);
         if (mode == 4u) {
+            if (!phase(1)) return;
             if (get_pe_id() == 0) {
                 const uint32_t local_core = static_cast<uint32_t>((tag >> 8) & 0xffu);
                 const uint32_t count = static_cast<uint32_t>((tag >> 16) & 0xffu);
@@ -495,7 +498,7 @@ extern "C" void frontend_entry4threads(int64_t *args) {
                 );
         } else if (mode == 3u) {
             base = const_cast<uint8_t *>(joined_input(args, 0, args[QTensorSlots + 2]));
-            if (get_pe_id() == 0) {
+            if (phase(1) && get_pe_id() == 0) {
                 const uint8_t *comm = address(args[direct && tag != 771u ? 2 : 3]);
                 const auto &hdr = *reinterpret_cast<const PostPlanHeader *>(comm);
                 const auto *plan = joined_input(args, direct ? (tag == 771u ? 4 : 3) : 5, args[QTensorSlots + 1]);
@@ -521,6 +524,7 @@ extern "C" void frontend_entry4threads(int64_t *args) {
             }
             pipe_sync();
             wse::init_block_group(args).sync();
+            if (!phase(2)) return;
             if (tag == 771u) {
                 auto *rope = reinterpret_cast<__bf16 *>(base);
                 dsv41_q_path::hadamard_quant_q<true>(

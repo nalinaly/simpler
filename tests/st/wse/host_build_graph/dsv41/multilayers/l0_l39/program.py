@@ -468,9 +468,30 @@ def _allocate(batch, model):
 
 
 @contextmanager
-def deploy(worker, samples, *, device_ids, build_dir, dispatch_dir=None, boundary=None, capture_hidden=False):
+def deploy(
+    worker,
+    samples,
+    *,
+    device_ids,
+    build_dir,
+    dispatch_dir=None,
+    boundary=None,
+    capture_hidden=False,
+    communication="incore",
+    lowering=None,
+):
     """Hold the registration, all cache generations and each local column through terminal readback."""
+    modes = {"incore": "InCore", "task": "Explicit", "distensor": "Distributed"}
+    policies = {"split": "Split", "fused": "Fused", "stream": "Stream"}
+    if communication not in modes or (communication != "distensor" and lowering is not None):
+        raise ValueError("choose incore, task, or distensor with an optional lowering")
+    if lowering is None:
+        lowering = "fused" if communication == "distensor" else "split"
+    if lowering not in policies:
+        raise ValueError("unknown DistTensor lowering")
     model = Backbone(worker, device_ids, build_dir, capture_hidden)
+    model.communication = modes[communication]
+    model.lowering = policies[lowering]
     config = CallConfig()
     if dispatch_dir is not None:
         config.output_prefix = str(dispatch_dir)
@@ -670,6 +691,8 @@ def _write_layout(path, model, variants):
 
     with path.open("w") as out:
         print("#pragma once\nnamespace dsv41::backbone {", file=out)
+        print(f"constexpr auto Communication = ddf::Mode::{model.communication};", file=out)
+        print(f"constexpr auto Execution = ddf::Lowering::{model.lowering};", file=out)
         print("constexpr bool Capture =", str(model.capture).lower(), ";", file=out)
         print("constexpr unsigned External =", len(model.signature), ";", file=out)
         write_variants(out, variants.values())

@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include "../../../../common/communication/phases.h"
 #include "layout.h"
 #include <array>
 #include <cstring>
@@ -236,7 +237,7 @@ inline void submit_stage(const Groups &graph, const Fields &fields, bool normali
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(Owners);
     invocation.launch_spec.set_require_sync_start(true);
-    rt_submit_wse_task(normalizing ? Norm : Projection, invocation, launch);
+    phases::submit(normalizing ? 201 : 1, normalizing ? Norm : Projection, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit hc_qa task");
 }
 

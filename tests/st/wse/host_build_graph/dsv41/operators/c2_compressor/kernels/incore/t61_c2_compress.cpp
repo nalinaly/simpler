@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include "../../../../common/communication/phase.h"
 #include "../../../../kernels/incore/kernel.h"
 #include "tensor.h"
 #include "intrinsic.h"
@@ -232,7 +233,10 @@ void compress(int64_t *args) {
         wse::CollectiveGroup<2> pair{0u, {{{local_core}, {s.dst_core}}}};
         wse::alltoallv(args, pair, entries, s.count, {});
     };
-    if (params[0] == 80) {
+    const dsv41::Phase phase(params[0]);
+    if (static_cast<unsigned>(params[0]) == 80) {
+        // The external send table covers all batches.
+        if (!phase(1)) return;
         if (!get_pe_id()) {
             const uint64_t dev_core = static_cast<uint64_t>(params[1]);
             const uint32_t local_core = static_cast<uint32_t>(dev_core >> 32);
@@ -288,98 +292,109 @@ void compress(int64_t *args) {
         const bool final = batch + 1 == batches;
         if (batch && params[3]) prefix = field(7);
         auto *x = batch ? field(5) : activation;
-        if (!pe) {
-            const auto *plan = ws + batch * InputBatchStride + InputPlanOff;
-            const auto &in = *reinterpret_cast<const InputPhase *>(plan);
-            const auto *sends = reinterpret_cast<const StridedSend *>(plan + sizeof(InputPhase));
-            for (unsigned i = 0; i < in.send_count; ++i)
-                push_strided(in.local_core, sends[i]);
-            if (in.has_recv) {
-                wse::CollectiveGroup<2> pair{1u, {{{in.recv_src_core}, {in.local_core}}}};
-                wse::alltoallv(args, pair, nullptr, 0u, {in.recv_notify_off, in.recv_bytes});
-            }
-        }
-        pipe_sync();
-        block.sync();
-        if (layout.flags & (1u << batch)) x = base + ((layout.flags >> 2 & 16383) * 64) + 1024 * batch;
-        project_shard(
-            reinterpret_cast<BF *>(x), reinterpret_cast<BF *>(weights) + 128 * pe,
-            reinterpret_cast<BF *>(weights + 65536) + 128 * pe, k + 128 * pe, g + 128 * pe
-        );
-        pipe_sync();
-        barrier.sync();
-        if (!pe) {
-            const auto &ar = *reinterpret_cast<const Table<80> *>(ws + ReduceTblOff);
-            wse::allreduce<float>(args, ar.group, ar.buffers, ReducePayload, wse::ReduceOp::SUM);
-        }
-        pipe_sync();
-        barrier.sync();
-
-        if (layout.pool != Missing) {
-            pipe_sync();
-            auto *carry = local ? reinterpret_cast<float *>(base + (batch ? layout.next_carry : layout.carry)) :
-                                  reinterpret_cast<float *>(params[7]);
-            auto *rotation = local ? reinterpret_cast<const float *>(base + layout.rotation) + 64 * batch :
-                                     reinterpret_cast<const float *>(params[6]);
-            pool_and_normalize(
-                base, layout, pe, odd, carry, params[4] ? reinterpret_cast<uint64_t>(field(3 + batch)) : 0, prefix,
-                rotation, reinterpret_cast<float *>(weights + 131072)
-            );
-            if (!final && odd && layout.pool == 0) {
-                const uint8_t *ar_dst = ws + ArDstOff;
-                peer::copy_bytes(base + layout.next_carry + pe * 512, ar_dst + 7 * 2048 + pe * 512, 512);
-                peer::copy_bytes(base + layout.next_carry + 2048 + pe * 512, ar_dst + 16384 + 7 * 2048 + pe * 512, 512);
+        if (phase(5 * batch + 1)) {
+            if (!pe) {
+                const auto *plan = ws + batch * InputBatchStride + InputPlanOff;
+                const auto &in = *reinterpret_cast<const InputPhase *>(plan);
+                const auto *sends = reinterpret_cast<const StridedSend *>(plan + sizeof(InputPhase));
+                for (unsigned i = 0; i < in.send_count; ++i)
+                    push_strided(in.local_core, sends[i]);
+                if (in.has_recv) {
+                    wse::CollectiveGroup<2> pair{1u, {{{in.recv_src_core}, {in.local_core}}}};
+                    wse::alltoallv(args, pair, nullptr, 0u, {in.recv_notify_off, in.recv_bytes});
+                }
             }
             pipe_sync();
             block.sync();
         }
-        if (final && layout.state != Missing && !pe) {
-            const unsigned first = 4 * (6 + odd) + 2 * (layout.state % 2);
-            const bool gate = layout.reducer == first + 32 || layout.reducer == first + 33;
-            auto *dest =
-                reinterpret_cast<uint8_t *>(k) + 2048 * (6 + odd) + 256 * layout.state + (gate ? 16384 - 256 : 0);
-            const unsigned src_col = (layout.state / 2) * 512 + (layout.state % 2) * 256;
-            const uint8_t *ar_dst = ws + ArDstOff;
-            peer::copy_bytes(dest, ar_dst + (6 + odd) * 2048 + src_col, 256);
-            peer::copy_bytes(dest + 256, ar_dst + 16384 + (6 + odd) * 2048 + src_col, 256);
+        if (phase(5 * batch + 2)) {
+            if (layout.flags & (1u << batch)) x = base + ((layout.flags >> 2 & 16383) * 64) + 1024 * batch;
+            project_shard(
+                reinterpret_cast<BF *>(x), reinterpret_cast<BF *>(weights) + 128 * pe,
+                reinterpret_cast<BF *>(weights + 65536) + 128 * pe, k + 128 * pe, g + 128 * pe
+            );
+            pipe_sync();
+            barrier.sync();
         }
-        pipe_sync();
-        barrier.sync();
-        if (hdr.run_phase4_mask & (1u << batch)) {
-            if (!pe && layout.pool != Missing) {
-                const auto &g4 = *reinterpret_cast<const Table<4> *>(ws + GatherTblOff);
-                wse::gather(args, g4.group, g4.buffers, 1024u);
+        if (phase(5 * batch + 3)) {
+            if (!pe) {
+                const auto &ar = *reinterpret_cast<const Table<80> *>(ws + ReduceTblOff);
+                wse::allreduce<float>(args, ar.group, ar.buffers, ReducePayload, wse::ReduceOp::SUM);
             }
             pipe_sync();
             barrier.sync();
-            if (!pe && hdr.is_pool0) {
-                for (unsigned s = 0; s < 8; ++s) {
-                    const unsigned pos = hdr.scatter_pos[s];
-                    for (unsigned p = 0; p < 4; ++p)
-                        peer::copy_bytes(
-                            ws + ScatterSrcOff + (pos * 4 + p) * 128, ws + GatherDstOff + (p * 8 + s) * 128, 128
-                        );
+        }
+        if (phase(5 * batch + 4)) {
+            if (layout.pool != Missing) {
+                pipe_sync();
+                auto *carry = local ? reinterpret_cast<float *>(base + (batch ? layout.next_carry : layout.carry)) :
+                                      reinterpret_cast<float *>(params[7]);
+                auto *rotation = local ? reinterpret_cast<const float *>(base + layout.rotation) + 64 * batch :
+                                         reinterpret_cast<const float *>(params[6]);
+                pool_and_normalize(
+                    base, layout, pe, odd, carry, params[4] ? reinterpret_cast<uint64_t>(field(3 + batch)) : 0, prefix,
+                    rotation, reinterpret_cast<float *>(weights + 131072)
+                );
+                if (!final && odd && layout.pool == 0) {
+                    const uint8_t *ar_dst = ws + ArDstOff;
+                    peer::copy_bytes(base + layout.next_carry + pe * 512, ar_dst + 7 * 2048 + pe * 512, 512);
+                    peer::copy_bytes(
+                        base + layout.next_carry + 2048 + pe * 512, ar_dst + 16384 + 7 * 2048 + pe * 512, 512
+                    );
                 }
                 pipe_sync();
+                block.sync();
             }
-            if (!pe && hdr.scatter_n) {
-                if (hdr.scatter_n == 8u) {
-                    const auto &sc = *reinterpret_cast<const Table<8> *>(ws + ScatterTblOff);
-                    wse::scatter(args, sc.group, sc.buffers, 512u);
-                } else {
-                    const auto &sc = *reinterpret_cast<const Table<9> *>(ws + ScatterTblOff);
-                    wse::scatter(args, sc.group, sc.buffers, 512u);
-                }
+            if (final && layout.state != Missing && !pe) {
+                const unsigned first = 4 * (6 + odd) + 2 * (layout.state % 2);
+                const bool gate = layout.reducer == first + 32 || layout.reducer == first + 33;
+                auto *dest =
+                    reinterpret_cast<uint8_t *>(k) + 2048 * (6 + odd) + 256 * layout.state + (gate ? 16384 - 256 : 0);
+                const unsigned src_col = (layout.state / 2) * 512 + (layout.state % 2) * 256;
+                const uint8_t *ar_dst = ws + ArDstOff;
+                peer::copy_bytes(dest, ar_dst + (6 + odd) * 2048 + src_col, 256);
+                peer::copy_bytes(dest + 256, ar_dst + 16384 + (6 + odd) * 2048 + src_col, 256);
             }
-            pipe_sync();
-            barrier.sync();
-            if (!pe && hdr.has_latent) peer::copy_bytes(prefix, ws + ScatterDstOff, 512u);
             pipe_sync();
             barrier.sync();
         }
-        if (!final && (layout.flags & 0x80000000u)) {
-            pipe_sync();
-            barrier.sync();
+        if (phase(5 * batch + 5)) {
+            if (hdr.run_phase4_mask & (1u << batch)) {
+                if (!pe && layout.pool != Missing) {
+                    const auto &g4 = *reinterpret_cast<const Table<4> *>(ws + GatherTblOff);
+                    wse::gather(args, g4.group, g4.buffers, 1024u);
+                }
+                pipe_sync();
+                barrier.sync();
+                if (!pe && hdr.is_pool0) {
+                    for (unsigned s = 0; s < 8; ++s) {
+                        const unsigned pos = hdr.scatter_pos[s];
+                        for (unsigned p = 0; p < 4; ++p)
+                            peer::copy_bytes(
+                                ws + ScatterSrcOff + (pos * 4 + p) * 128, ws + GatherDstOff + (p * 8 + s) * 128, 128
+                            );
+                    }
+                    pipe_sync();
+                }
+                if (!pe && hdr.scatter_n) {
+                    if (hdr.scatter_n == 8u) {
+                        const auto &sc = *reinterpret_cast<const Table<8> *>(ws + ScatterTblOff);
+                        wse::scatter(args, sc.group, sc.buffers, 512u);
+                    } else {
+                        const auto &sc = *reinterpret_cast<const Table<9> *>(ws + ScatterTblOff);
+                        wse::scatter(args, sc.group, sc.buffers, 512u);
+                    }
+                }
+                pipe_sync();
+                barrier.sync();
+                if (!pe && hdr.has_latent) peer::copy_bytes(prefix, ws + ScatterDstOff, 512u);
+                pipe_sync();
+                barrier.sync();
+            }
+            if (!final && (layout.flags & 0x80000000u)) {
+                pipe_sync();
+                barrier.sync();
+            }
         }
     }
     pipe_sync();

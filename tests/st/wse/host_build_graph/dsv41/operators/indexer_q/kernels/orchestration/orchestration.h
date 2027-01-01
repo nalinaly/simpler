@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include "../../../../common/communication/phases.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -253,7 +254,7 @@ inline void project(const IndexInputs &f) {
     }
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
-    rt_submit_wse_task(plan.kernel, invocation, launch);
+    phases::submit(130, plan.kernel, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("K130 submission failed");
 }
 
@@ -315,7 +316,7 @@ inline void post(const IndexInputs &f) {
     plan.bind_senders();
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(plan.launch.placement.size());
-    rt_submit_wse_task(plan.kernel, invocation, plan.launch);
+    phases::submit(130, plan.kernel, invocation, plan.launch, 0, 1, true);
     if (rt_is_fatal()) throw std::runtime_error("K130 submission failed");
 }
 

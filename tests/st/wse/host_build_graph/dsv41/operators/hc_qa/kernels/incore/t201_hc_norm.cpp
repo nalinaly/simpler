@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include "../../../../common/communication/phase.h"
 #include "kernel.h"
 #include <wse/collective.h>
 #include "../../../../kernels/incore/kernel.h"
@@ -156,76 +157,86 @@ static void sum_statistics(uint8_t *local, unsigned pe) {
 }
 
 extern "C" void kernel_entry(int64_t *args) {
+    const dsv41::Phase phase(args[4]);
     auto *local = address(args[0]);
     const unsigned prefix = layout::PRIVATE_BYTES - args[9];
     const unsigned pe = get_pe_id(args);
     const auto rms_epsilon = __builtin_bit_cast(float, static_cast<uint32_t>(args[7]));
     auto group = wse::init_group(args, args[6]);
     auto block = wse::init_block_group(args);
-    synchronize_inputs(group);
-    // All ranks retire the previous launch before clearing arrivals and saved targets.
-    peer::zero_bytes(local + (layout::COMM_NOTIFY - prefix), layout::COMM_NOTIFY_BYTES, pe);
-    synchronize_inputs(group);
-    if (args[8]) {
-        const uint32_t remote_mask = *reinterpret_cast<const uint32_t *>(local + (layout::INPUT_MASK_OFF - prefix));
-        const auto *plan = local + (layout::INPUT_PLAN_OFF - prefix);
-        const auto &hdr = *reinterpret_cast<const wse::CollectiveGroup<FrontMembers> *>(plan);
-        const auto send_count = *reinterpret_cast<const uint32_t *>(plan + sizeof(hdr));
-        const auto &recv = *reinterpret_cast<const wse::AllToAllVReceive *>(plan + sizeof(hdr) + 4);
-        const auto *sends = reinterpret_cast<const wse::AllToAllVSend *>(plan + sizeof(hdr) + 12);
-        if (!pe && (send_count || recv.remote_bytes)) wse::alltoallv(args, hdr, sends, send_count, recv);
-        for (unsigned field = 0; field < 2; ++field) {
-            if (!((args[8] & ~remote_mask) & (1u << field))) continue;
-            const auto &t = tensor(args[1 + field]);
-            const auto *src_base =
-                reinterpret_cast<const uint8_t *>(t.buffer.addr) + t.start_offset * get_element_size(t.dtype);
-            auto *dst_base = local + ((field ? 4096u : 0u) - prefix);
-            const unsigned bytes = field ? 128u : 4096u;
-            const unsigned chunk = bytes / 4;
-            if (field == 0) {
-                for (unsigned off = 0; off < chunk; off += 128) {
-                    Memory<uint8_t, 128> src(const_cast<uint8_t *>(src_base + pe * chunk + off));
-                    Memory<uint8_t, 128> dst(dst_base + pe * chunk + off);
+    if (phase(1)) {
+        synchronize_inputs(group);
+        // All ranks retire the previous launch before clearing arrivals and saved targets.
+        peer::zero_bytes(local + (layout::COMM_NOTIFY - prefix), layout::COMM_NOTIFY_BYTES, pe);
+        synchronize_inputs(group);
+        if (args[8]) {
+            const uint32_t remote_mask = *reinterpret_cast<const uint32_t *>(local + (layout::INPUT_MASK_OFF - prefix));
+            const auto *plan = local + (layout::INPUT_PLAN_OFF - prefix);
+            const auto &hdr = *reinterpret_cast<const wse::CollectiveGroup<FrontMembers> *>(plan);
+            const auto send_count = *reinterpret_cast<const uint32_t *>(plan + sizeof(hdr));
+            const auto &recv = *reinterpret_cast<const wse::AllToAllVReceive *>(plan + sizeof(hdr) + 4);
+            const auto *sends = reinterpret_cast<const wse::AllToAllVSend *>(plan + sizeof(hdr) + 12);
+            if (!pe && (send_count || recv.remote_bytes)) wse::alltoallv(args, hdr, sends, send_count, recv);
+            for (unsigned field = 0; field < 2; ++field) {
+                if (!((args[8] & ~remote_mask) & (1u << field))) continue;
+                const auto &t = tensor(args[1 + field]);
+                const auto *src_base =
+                    reinterpret_cast<const uint8_t *>(t.buffer.addr) + t.start_offset * get_element_size(t.dtype);
+                auto *dst_base = local + ((field ? 4096u : 0u) - prefix);
+                const unsigned bytes = field ? 128u : 4096u;
+                const unsigned chunk = bytes / 4;
+                if (field == 0) {
+                    for (unsigned off = 0; off < chunk; off += 128) {
+                        Memory<uint8_t, 128> src(const_cast<uint8_t *>(src_base + pe * chunk + off));
+                        Memory<uint8_t, 128> dst(dst_base + pe * chunk + off);
+                        Vector<uint8_t, 128> v;
+                        TLOAD(v, src);
+                        TSTORE(dst, v);
+                    }
+                } else if (pe == 0) {
+                    Memory<uint8_t, 128> src(const_cast<uint8_t *>(src_base));
+                    Memory<uint8_t, 128> dst(dst_base);
                     Vector<uint8_t, 128> v;
                     TLOAD(v, src);
                     TSTORE(dst, v);
                 }
-            } else if (pe == 0) {
-                Memory<uint8_t, 128> src(const_cast<uint8_t *>(src_base));
-                Memory<uint8_t, 128> dst(dst_base);
-                Vector<uint8_t, 128> v;
-                TLOAD(v, src);
-                TSTORE(dst, v);
             }
+            pipe_sync();
+            block.sync();
         }
-        pipe_sync();
-        block.sync();
     }
     operator_linx::invoke(args, [&] {
-        auto *x = (args[8] & 1) ? local : address(args[1]);
-        auto *pre_mix = (args[8] & 2) ? local + (4096u - prefix) : address(args[2]);
-        prepare_local(
-            local, prefix, address(args[3]), pe, reinterpret_cast<BF *>(x), reinterpret_cast<float *>(pre_mix)
-        );
-        pipe_sync();
-        block.sync();
-        const auto &stat_table =
-            *reinterpret_cast<const layout::Table<FrontMembers> *>(local + (layout::STAT_TABLE_OFF - prefix));
-        if (pe == 0) wse::gather(args, stat_table.group, stat_table.buffers, layout::STAT_PAYLOAD);
-        pipe_sync();
-        block.sync();
-        if (stat_table.group.rank() == 0) sum_statistics(local + args[9], pe);
-        pipe_sync();
-        block.sync();
-        if (pe == 0) {
-            const auto &bcast_table =
-                *reinterpret_cast<const layout::Table<FrontMembers> *>(local + (layout::STAT_BCAST_TABLE_OFF - prefix));
-            wse::broadcast(args, bcast_table.group, bcast_table.buffers, layout::STAT_PAYLOAD);
+        if (phase(2)) {
+            auto *x = (args[8] & 1) ? local : address(args[1]);
+            auto *pre_mix = (args[8] & 2) ? local + (4096u - prefix) : address(args[2]);
+            prepare_local(
+                local, prefix, address(args[3]), pe, reinterpret_cast<BF *>(x), reinterpret_cast<float *>(pre_mix)
+            );
+            pipe_sync();
+            block.sync();
         }
-        pipe_sync();
-        block.sync();
-        for (unsigned t = 2 * pe; t < 2 * pe + 2; ++t)
-            normalize_quantize(local, prefix, address(args[3]), pe, t, rms_epsilon);
-        pipe_sync();
+        if (phase(3)) {
+            const auto &stat_table =
+                *reinterpret_cast<const layout::Table<FrontMembers> *>(local + (layout::STAT_TABLE_OFF - prefix));
+            if (pe == 0) wse::gather(args, stat_table.group, stat_table.buffers, layout::STAT_PAYLOAD);
+            pipe_sync();
+            block.sync();
+            if (stat_table.group.rank() == 0) sum_statistics(local + args[9], pe);
+            pipe_sync();
+            block.sync();
+            if (pe == 0) {
+                const auto &bcast_table = *reinterpret_cast<const layout::Table<FrontMembers> *>(
+                    local + (layout::STAT_BCAST_TABLE_OFF - prefix)
+                );
+                wse::broadcast(args, bcast_table.group, bcast_table.buffers, layout::STAT_PAYLOAD);
+            }
+            pipe_sync();
+            block.sync();
+        }
+        if (phase(4)) {
+            for (unsigned t = 2 * pe; t < 2 * pe + 2; ++t)
+                normalize_quantize(local, prefix, address(args[3]), pe, t, rms_epsilon);
+            pipe_sync();
+        }
     });
 }

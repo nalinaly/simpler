@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include "../../../../common/communication/phase.h"
 #include <algorithm>
 #include <array>
 #include <pto/pto-inst.hpp>
@@ -299,22 +300,30 @@ inline void apply_gate(
     pto::TLOAD(x_low, x_low_mem);
     pto::TLOAD(x_high, x_high_mem);
     auto *stats = reinterpret_cast<float *>(arena + layout::Stats) + pe * StatsWidth;
-    accumulate_stats(
-        x_low, x_high, key_low, key_high, reinterpret_cast<float *>(model.scales + GateOffset) + pe * Shard, stats
-    );
-    pipe_sync();
+    const dsv41::Phase phase(args[13]);
+    if (phase(3)) {
+        accumulate_stats(
+            x_low, x_high, key_low, key_high, reinterpret_cast<float *>(model.scales + GateOffset) + pe * Shard, stats
+        );
+        pipe_sync();
+    }
     const auto &table = directory.statistics;
     auto block = wse::init_block_group(args);
     auto group = wse::init_group(args, args[12]);
     auto *f64_src = reinterpret_cast<double *>(arena + layout::StatsF64Src) + pe * StatsWidth;
     auto *f64_dst = reinterpret_cast<double *>(arena + layout::StatsF64Dst) + pe * StatsWidth;
-    for (unsigned i = 0; i < StatsWidth; ++i)
-        f64_src[i] = static_cast<double>(stats[i]);
-    pipe_sync();
-    group.sync();
-    if (!pe) wse::allreduce<double>(args, table.group, table.buffers, layout::StatsF64Bytes, wse::ReduceOp::SUM);
-    pipe_sync();
-    block.sync();
+    if (phase(3)) {
+        for (unsigned i = 0; i < StatsWidth; ++i)
+            f64_src[i] = static_cast<double>(stats[i]);
+        pipe_sync();
+    }
+    if (phase(4)) {
+        group.sync();
+        if (!pe) wse::allreduce<double>(args, table.group, table.buffers, layout::StatsF64Bytes, wse::ReduceOp::SUM);
+        pipe_sync();
+        block.sync();
+    }
+    if (!phase(5)) return;
     for (unsigned i = 0; i < StatsWidth; ++i)
         stats[i] = static_cast<float>(f64_dst[i]);
     pipe_sync();
@@ -372,6 +381,7 @@ void lookup_local(int64_t *args, unsigned pe, uint8_t *arena) {
 }  // namespace
 
 extern "C" void engram_compute(int64_t *args) {
+    const dsv41::Phase phase(args[13]);
     auto *arena = tensor(args[0]);
     const auto *input = reinterpret_cast<const Tensor *>(args[1]);
     auto *x = reinterpret_cast<BF *>(input->buffer.addr + input->start_offset * get_element_size(input->dtype));
@@ -386,15 +396,29 @@ extern "C" void engram_compute(int64_t *args) {
     if (rank >= Owners || reinterpret_cast<Tensor *>(args[2])->nbytes() != layout::DirectoryBytes) __builtin_trap();
     pipe_sync();
     group.sync();
-    if (rank < LookupOwners) lookup_local(args, pe, arena);
-    pipe_sync();
-    block.sync();
-    gather_lookup(args, pe, arena, write_lookup, rank, directory, block);
+    if (phase(1)) {
+        if (rank < LookupOwners) lookup_local(args, pe, arena);
+        pipe_sync();
+        block.sync();
+    }
+    if (phase(2)) {
+        gather_lookup(args, pe, arena, write_lookup, rank, directory, block);
+    }
     ProjectionTile key_low, key_high, value;
-    project(
-        pe, arena, model, write_lookup ? reinterpret_cast<BF *>(arena + (rank < 4 ? layout::KV : 68544)) : nullptr,
-        key_low, key_high, value
-    );
+    if (phase(3))
+        project(
+            pe, arena, model, write_lookup ? reinterpret_cast<BF *>(arena + (rank < 4 ? layout::KV : 68544)) : nullptr,
+            key_low, key_high, value
+        );
+    // Reuse the dead packet source across the statistics reduction.
+    if (phase.id) {
+        constexpr unsigned elements = Tokens * TileCols;
+        static_assert(layout::PacketSrc + PeCount * elements * sizeof(BF) <= layout::RowSrc);
+        Matrix<BF, Tokens, TileCols> saved(reinterpret_cast<BF *>(arena + layout::PacketSrc) + pe * elements);
+        if (phase(3)) pto::TSTORE(saved, value);
+        if (phase(5)) pto::TLOAD(value, saved);
+    }
+    if (phase.id && phase.id < 3) return;
     operator_linx::invoke(args, [&] {
         apply_gate(args, pe, arena, model, x, y, directory, key_low, key_high, value);
     });

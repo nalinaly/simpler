@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include "../../../../common/communication/phase.h"
 #include "../../../../kernels/incore/kernel.h"
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
@@ -92,10 +93,12 @@ void combine_expert_residual(
 }  // namespace
 
 extern "C" void kernel_entry(int64_t *args) {
+    const dsv41::Phase phase(args[12]);
     const unsigned rank = args[12], pe = get_pe_id();
     const uint32_t local_core = static_cast<uint32_t>(args[13]);
     operator_linx::invoke(args, [&] {
         if (rank >= 80) {
+            if (!phase(1)) return;
             if (!pe) {
                 const unsigned count = args[15];
                 for (unsigned i = 0; i < count; ++i) {
@@ -117,85 +120,92 @@ extern "C" void kernel_entry(int64_t *args) {
             return reinterpret_cast<uint8_t *>(v.buffer.addr + v.start_offset);
         };
         const auto *arena = field(0);
-        auto *arena_mut = const_cast<uint8_t *>(arena);
-        if (!pe) {
-            const auto &ext = *reinterpret_cast<const dsv41::ffn::ExtRecvTable *>(arena + dsv41::ffn::ExtInfoOffset);
-            for (unsigned i = 0; i < ext.count; ++i) {
-                const auto &e = ext.entries[i];
-                wse::CollectiveGroup<2> pair{1u, {{{e.src_core}, {local_core}}}};
-                wse::alltoallv(args, pair, nullptr, 0u, {e.notify_offset, e.bytes});
-            }
-            const auto *plan = arena + dsv41::ffn::PlanOffset + 64;
-            const auto &hdr = *reinterpret_cast<const wse::CollectiveGroup<80> *>(plan);
-            const auto send_count = *reinterpret_cast<const uint32_t *>(plan + sizeof(hdr));
-            const auto &recv = *reinterpret_cast<const wse::AllToAllVReceive *>(plan + sizeof(hdr) + 4);
-            const auto *sends = reinterpret_cast<const wse::AllToAllVSend *>(plan + sizeof(hdr) + 12);
-            wse::alltoallv(args, hdr, sends, send_count, recv);
-        }
-        pipe_sync();
         auto group = wse::init_group(args, args[14]);
-        group.sync();
-        const auto &sel_hdr =
-            *reinterpret_cast<const dsv41::ffn::SelGatherHeader *>(arena + dsv41::ffn::SelGatherHdrOff);
-        if (!pe && sel_hdr.gather_n) {
-            const uint8_t *tbl = arena + dsv41::ffn::SelGatherTblOff;
-            auto run_sg = [&](auto tag) {
-                const auto &g = *reinterpret_cast<const dsv41::ffn::Table<decltype(tag)::value> *>(tbl);
-                wse::gather(args, g.group, g.buffers, 48u);
-            };
-            switch (sel_hdr.gather_n) {
-            case 2u:
-                run_sg(std::integral_constant<size_t, 2>{});
-                break;
-            case 3u:
-                run_sg(std::integral_constant<size_t, 3>{});
-                break;
-            case 4u:
-                run_sg(std::integral_constant<size_t, 4>{});
-                break;
-            case 5u:
-                run_sg(std::integral_constant<size_t, 5>{});
-                break;
-            case 6u:
-                run_sg(std::integral_constant<size_t, 6>{});
-                break;
-            case 7u:
-                run_sg(std::integral_constant<size_t, 7>{});
-                break;
-            case 8u:
-                run_sg(std::integral_constant<size_t, 8>{});
-                break;
-            case 9u:
-                run_sg(std::integral_constant<size_t, 9>{});
-                break;
-            default:
-                __builtin_trap();
+        auto *arena_mut = const_cast<uint8_t *>(arena);
+        if (phase(1)) {
+            if (!pe) {
+                const auto &ext =
+                    *reinterpret_cast<const dsv41::ffn::ExtRecvTable *>(arena + dsv41::ffn::ExtInfoOffset);
+                for (unsigned i = 0; i < ext.count; ++i) {
+                    const auto &e = ext.entries[i];
+                    wse::CollectiveGroup<2> pair{1u, {{{e.src_core}, {local_core}}}};
+                    wse::alltoallv(args, pair, nullptr, 0u, {e.notify_offset, e.bytes});
+                }
+                const auto *plan = arena + dsv41::ffn::PlanOffset + 64;
+                const auto &hdr = *reinterpret_cast<const wse::CollectiveGroup<80> *>(plan);
+                const auto send_count = *reinterpret_cast<const uint32_t *>(plan + sizeof(hdr));
+                const auto &recv = *reinterpret_cast<const wse::AllToAllVReceive *>(plan + sizeof(hdr) + 4);
+                const auto *sends = reinterpret_cast<const wse::AllToAllVSend *>(plan + sizeof(hdr) + 12);
+                wse::alltoallv(args, hdr, sends, send_count, recv);
             }
+            pipe_sync();
+
+            group.sync();
+            const auto &sel_hdr =
+                *reinterpret_cast<const dsv41::ffn::SelGatherHeader *>(arena + dsv41::ffn::SelGatherHdrOff);
+            if (!pe && sel_hdr.gather_n) {
+                const uint8_t *tbl = arena + dsv41::ffn::SelGatherTblOff;
+                auto run_sg = [&](auto tag) {
+                    const auto &g = *reinterpret_cast<const dsv41::ffn::Table<decltype(tag)::value> *>(tbl);
+                    wse::gather(args, g.group, g.buffers, 48u);
+                };
+                switch (sel_hdr.gather_n) {
+                case 2u:
+                    run_sg(std::integral_constant<size_t, 2>{});
+                    break;
+                case 3u:
+                    run_sg(std::integral_constant<size_t, 3>{});
+                    break;
+                case 4u:
+                    run_sg(std::integral_constant<size_t, 4>{});
+                    break;
+                case 5u:
+                    run_sg(std::integral_constant<size_t, 5>{});
+                    break;
+                case 6u:
+                    run_sg(std::integral_constant<size_t, 6>{});
+                    break;
+                case 7u:
+                    run_sg(std::integral_constant<size_t, 7>{});
+                    break;
+                case 8u:
+                    run_sg(std::integral_constant<size_t, 8>{});
+                    break;
+                case 9u:
+                    run_sg(std::integral_constant<size_t, 9>{});
+                    break;
+                default:
+                    __builtin_trap();
+                }
+            }
+            pipe_sync();
+            group.sync();
+            if (!pe && sel_hdr.is_root) {
+                for (unsigned t = 0; t < 8; ++t)
+                    peer::copy_bytes(
+                        arena_mut + dsv41::ffn::GatherOffset + t * 48u,
+                        arena_mut + dsv41::ffn::SelGatherDstOff + sel_hdr.perm[t] * 48u, 48u
+                    );
+                pipe_sync();
+            }
+            if (!pe) {
+                const auto *bcast = arena + dsv41::ffn::BroadcastOffset;
+                const auto &bgroup = *reinterpret_cast<const wse::CollectiveGroup<80> *>(bcast);
+                constexpr size_t BufOff = (sizeof(wse::CollectiveGroup<80>) + 3u) & ~3u;
+                const auto &bbufs = *reinterpret_cast<const std::array<wse::CollectiveBuffer, 80> *>(bcast + BufOff);
+                wse::broadcast(args, bgroup, bbufs, dsv41::ffn::SelectionBytes);
+            }
+            pipe_sync();
+            wse::init_block_group(args).sync();
         }
-        pipe_sync();
-        group.sync();
-        if (!pe && sel_hdr.is_root) {
-            for (unsigned t = 0; t < 8; ++t)
-                peer::copy_bytes(
-                    arena_mut + dsv41::ffn::GatherOffset + t * 48u,
-                    arena_mut + dsv41::ffn::SelGatherDstOff + sel_hdr.perm[t] * 48u, 48u
-                );
+        if (phase(2)) {
+            const auto *selections = reinterpret_cast<const Selection *>(arena + dsv41::ffn::SelectionOffset);
+            combine_expert_residual(
+                args, arena, selections, reinterpret_cast<BF *>(field(1)), pe, field(2),
+                reinterpret_cast<float *>(field(3))
+            );
             pipe_sync();
         }
-        if (!pe) {
-            const auto *bcast = arena + dsv41::ffn::BroadcastOffset;
-            const auto &bgroup = *reinterpret_cast<const wse::CollectiveGroup<80> *>(bcast);
-            constexpr size_t BufOff = (sizeof(wse::CollectiveGroup<80>) + 3u) & ~3u;
-            const auto &bbufs = *reinterpret_cast<const std::array<wse::CollectiveBuffer, 80> *>(bcast + BufOff);
-            wse::broadcast(args, bgroup, bbufs, dsv41::ffn::SelectionBytes);
-        }
-        pipe_sync();
-        wse::init_block_group(args).sync();
-        const auto *selections = reinterpret_cast<const Selection *>(arena + dsv41::ffn::SelectionOffset);
-        combine_expert_residual(
-            args, arena, selections, reinterpret_cast<BF *>(field(1)), pe, field(2), reinterpret_cast<float *>(field(3))
-        );
-        pipe_sync();
         group.sync();
     });
 }

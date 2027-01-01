@@ -91,7 +91,7 @@ def _usage(ranges, capacity, reserve):
 
 
 def audit_reuse(values, calendar):
-    """Prove each overlapping reuse follows every prior user in the completion DAG."""
+    """Prove each reuse follows every earlier Block access or a joined Task completion."""
     ancestors = []
     for task, waits in enumerate(calendar["waits"]):
         parents = set(waits)
@@ -100,31 +100,53 @@ def audit_reuse(values, calendar):
             parents.update(ancestors[parent])
         ancestors.append(parents)
 
+    # Calendar rows retire serially only on their own Core. A smaller tick on
+    # another Core cannot replace a dependency on Task completion.
+    rows = {}
+    for core, lane in enumerate(calendar.get("cores", ())):
+        for index, row in enumerate(lane):
+            key = (row["task"], row["block"])
+            assert key not in rows
+            rows[key] = (core, index)
+
+    def finished(reader, writer):
+        if reader[0] in ancestors[writer[0]]:
+            return True
+        if not rows:
+            return False
+        old_core, old_row = rows[reader]
+        new_core, new_row = rows[writer]
+        return old_core == new_core and old_row < new_row
+
     # Both QR slices retain the root base, including the scale view at byte 10240.
     accesses = {v["address"]: set() for v in values}
     for task in calendar["bindings"]:
-        for block in task["blocks"]:
+        for rank, block in enumerate(task["blocks"]):
+            key = (task["task"], rank)
             for view in block["views"]:
                 if view["base"] in accesses:
-                    accesses[view["base"]].add(task["task"])
+                    if rows:
+                        assert rows[key][0] == block["core"]
+                    accesses[view["base"]].add(key)
 
     slots = {}
     for v in sorted(values, key=lambda item: item["first_task"]):
         first, last = v["first_task"], v["last_task"]
         remaining = accesses[v["address"]]
-        users = {task for task in remaining if first <= task <= last}
-        assert first < last and {first, last} <= users, (v, users)
+        users = {key for key in remaining if first <= key[0] <= last}
+        writers = {key for key in users if key[0] == first}
+        assert first < last and writers and any(key[0] == last for key in users), (v, users)
         remaining.difference_update(users)
         prior = slots.setdefault(v["core"], [])
         for other, readers in prior:
             if other["offset"] < v["offset"] + v["reserved"] and v["offset"] < other["offset"] + other["reserved"]:
-                missing = readers - ancestors[first]
+                missing = {reader for reader in readers if any(not finished(reader, writer) for writer in writers)}
                 assert not missing, f"Core {v['core']} task {first} reuses SRAM before tasks {sorted(missing)} complete"
         prior.append((v, users))
     assert not any(accesses.values()), "receiver access outside its recorded lifetime"
 
 
-def check_capture(document, steps, capture):
+def check_capture(document, steps, capture, *, split=False):
     """No K230 may become a predecessor of the next layer, even indirectly."""
     by_id = sorted(document["tasks"], key=lambda t: int(t["task_id"]))
     tasks = [int(t["task_id"]) for t in by_id]
@@ -136,6 +158,10 @@ def check_capture(document, steps, capture):
         assert 0 <= a < b < len(tasks)
         parents[b].add(a)
     combines = [i for i, k in enumerate(kernels) if k == 136]
+    if split:
+        assert len(combines) == 2 * len(steps)
+        assert all(second == first + 1 for first, second in zip(combines[::2], combines[1::2], strict=True))
+        combines = combines[1::2]
     assert len(combines) == len(steps)
     taps = [i + 1 for step, i in zip(steps, combines, strict=True) if capture and step.layer in (36, 37, 38)]
     assert [i for i, k in enumerate(kernels) if k == 230] == taps
@@ -191,10 +217,14 @@ def audit_receivers(directory, model):
     _check_bindings(model, calendar)
     dependencies = directory / "deps.json"
     if dependencies.exists():
-        check_capture(json.loads(dependencies.read_bytes()), model.steps, model.capture)
+        check_capture(json.loads(dependencies.read_bytes()), model.steps, model.capture, split=_split(model))
     reused = sum(bool(v["reused_from"]) for v in values)
     assert reused > 0
     return dict(count=len(values), reused=reused, peak=max(v["peak"] for v in values))
+
+
+def _split(model):
+    return model.communication != "InCore" and model.lowering != "Fused"
 
 
 def _check_mla_targets(model, values, calendar):
@@ -228,7 +258,10 @@ def _check_mla_targets(model, values, calendar):
                 # K226 consumes the QA packet before its workspace and QR destination.
                 writer_slot = 2 if size == 10560 else 1
                 assert users.pop(writer) == [(writer_slot, 0, size, version)]
-                expected = [whole]
+                # All phases bind the same typed ABI. Check every occurrence, including
+                # the eight four-head gather/merge rounds in the sparse attention task.
+                copies = {2048: 2, 10560: 1, 32768: 6 + 2 * 8}[size] if _split(model) else 1
+                expected = [whole] * copies
                 if size == 10560 and step.family in ("c2_full", "c1_full", "c1_reindex"):
                     # C1 odd ranks consume the packed record. Other QB ranks split codes and scales.
                     split = [(1, 0, 10240, version), (2, 10240, 320, version)]
@@ -266,6 +299,9 @@ def _check_bindings(model, calendar):
         n = step.layer
         x = model.endpoints(n, "Combine.x")
         combine = min(owners[x[0].address.base])
+        if _split(model):
+            assert combine + 1 in owners[x[0].address.base]
+            combine += 1
         blocks = bindings[combine]["blocks"]
         assert len(blocks) == 120
         # The 120-Core die has no spare sender Core: the one external routed sender runs on its expert owner.
@@ -401,7 +437,20 @@ def _check(step, model, expected, independent, baseline=None):
     return report, (x.reshape(80, 8, 4, 64).transpose(1, 2, 0, 3).reshape(8, 4, 5120), pre[0])
 
 
-def test_backbone(wse_backbone_worker, st_device_ids, tmp_path):
+execution_modes = pytest.mark.parametrize(
+    ("communication", "lowering"),
+    [
+        pytest.param("incore", None, id="incore"),
+        pytest.param("task", None, id="task"),
+        pytest.param("distensor", "split", id="distensor-split"),
+        pytest.param("distensor", "fused", id="distensor-fused"),
+        pytest.param("distensor", "stream", id="distensor-stream"),
+    ],
+)
+
+
+@execution_modes
+def test_backbone(wse_backbone_worker, st_device_ids, tmp_path, communication, lowering):
     steps = schedule()
     assert len(steps) == 40
     assert [s.layer for s in steps] == list(range(40))
@@ -436,7 +485,13 @@ def test_backbone(wse_backbone_worker, st_device_ids, tmp_path):
     with (
         patch.object(worker, "_submit_locked", wraps=worker._submit_locked) as submit,
         deploy(
-            worker, samples(), device_ids=st_device_ids, build_dir=root / "build", dispatch_dir=root / "dispatch"
+            worker,
+            samples(),
+            communication=communication,
+            lowering=lowering,
+            device_ids=st_device_ids,
+            build_dir=root / "build",
+            dispatch_dir=root / "dispatch",
         ) as model,
     ):
         assert model.run.finalized
@@ -452,6 +507,8 @@ def test_backbone(wse_backbone_worker, st_device_ids, tmp_path):
         assert set(model.scans) == {2, 8, 14, 20, 24, 28, 32, 36}
         receivers = audit_receivers(root / "dispatch", model)
         summary = dict(
+            communication=communication,
+            lowering=lowering,
             receivers=receivers,
             submissions=submit.call_count,
             elapsed=monotonic() - start,

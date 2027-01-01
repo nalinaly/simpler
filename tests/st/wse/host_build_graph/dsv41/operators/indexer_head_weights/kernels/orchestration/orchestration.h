@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include "../../../../common/communication/phases.h"
 #include <functional>
 #include "layout.h"
 #include <array>
@@ -183,7 +184,7 @@ inline void reduce(const Groups &graph, const Fields &f) {
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(Ranks);
     invocation.launch_spec.set_require_sync_start(true);
-    rt_submit_wse_task(plan.kernel, invocation, launch);
+    phases::submit(131, plan.kernel, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("weights reduction submission failed");
 }
 

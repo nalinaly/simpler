@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include "../../../../common/communication/phase.h"
 #include "../../../../kernels/incore/kernel.h"
 #include "tensor.h"
 #include "intrinsic.h"
@@ -175,7 +176,10 @@ void compress(int64_t *args) {
         return data(*reinterpret_cast<const Tensor *>(args[slot]));
     };
     auto *base = data(*reinterpret_cast<const Tensor *>(args[0]));
-    if (params[0] == 80) {
+    const dsv41::Phase phase(params[0]);
+    if (static_cast<unsigned>(params[0]) == 80) {
+        // The external send table covers all batches.
+        if (!phase(1)) return;
         if (!get_pe_id()) {
             const uint64_t dev_core = static_cast<uint64_t>(params[1]);
             const uint32_t local_core = static_cast<uint32_t>(dev_core >> 32);
@@ -231,63 +235,75 @@ void compress(int64_t *args) {
         auto *partial = base + layout.partial[b];
         auto *x = b ? field(5) : activation;
         auto *ws = base + layout.exchange + b * c1_compressor::BatchStride;
-        if (!pe) {
-            const auto *plan = ws + c1_compressor::InputPlanOff;
-            const auto &in = *reinterpret_cast<const InputPhase *>(plan);
-            const auto *sends = reinterpret_cast<const PeerSend *>(plan + sizeof(InputPhase));
-            for (unsigned i = 0; i < in.send_count; ++i) {
-                wse::CollectiveGroup<2> pair{0u, {{{in.local_core}, {sends[i].dst_core}}}};
-                const wse::AllToAllVSend s{1u, sends[i].src_off, sends[i].dst_off, sends[i].bytes, sends[i].notify_off};
-                wse::alltoallv(args, pair, &s, 1u, {});
+        if (phase(5 * b + 1)) {
+            if (!pe) {
+                const auto *plan = ws + c1_compressor::InputPlanOff;
+                const auto &in = *reinterpret_cast<const InputPhase *>(plan);
+                const auto *sends = reinterpret_cast<const PeerSend *>(plan + sizeof(InputPhase));
+                for (unsigned i = 0; i < in.send_count; ++i) {
+                    wse::CollectiveGroup<2> pair{0u, {{{in.local_core}, {sends[i].dst_core}}}};
+                    const wse::AllToAllVSend s{
+                        1u, sends[i].src_off, sends[i].dst_off, sends[i].bytes, sends[i].notify_off
+                    };
+                    wse::alltoallv(args, pair, &s, 1u, {});
+                }
+                if (in.has_recv) {
+                    wse::CollectiveGroup<2> pair{1u, {{{in.recv_src_core}, {in.local_core}}}};
+                    wse::alltoallv(args, pair, nullptr, 0u, {in.recv_notify_off, in.recv_bytes});
+                }
             }
-            if (in.has_recv) {
-                wse::CollectiveGroup<2> pair{1u, {{{in.recv_src_core}, {in.local_core}}}};
-                wse::alltoallv(args, pair, nullptr, 0u, {in.recv_notify_off, in.recv_bytes});
-            }
+            pipe_sync();
+            block.sync();
         }
-        pipe_sync();
-        block.sync();
-        if (layout.gathers & (1u << b)) x = base + layout.scratch + 1024 * b;
-        project_shard(
-            reinterpret_cast<BF16 *>(x), reinterpret_cast<BF16 *>(weights) + ColsPerPe * pe,
-            reinterpret_cast<float *>(partial) + ColsPerPe * pe
-        );
-        pipe_sync();
-        group.sync();
-        if (!pe) {
-            const auto &tbl =
-                *reinterpret_cast<const c1_compressor::Table<ComputeCores> *>(ws + c1_compressor::ReduceTblOff);
-            wse::allreduce<float>(args, tbl.group, tbl.buffers, c1_compressor::ReducePayload, wse::ReduceOp::SUM);
-        }
-        pipe_sync();
-        block.sync();
-        if (row != Missing) {
-            auto *value = reinterpret_cast<float *>(ws + c1_compressor::ReduceDstOff) + row * Channels;
-            peer::copy_bytes(
-                partial + (row * Channels + pe * ColsPerPe) * sizeof(float), value + pe * ColsPerPe,
-                ColsPerPe * sizeof(float)
+        if (phase(5 * b + 2)) {
+            if (layout.gathers & (1u << b)) x = base + layout.scratch + 1024 * b;
+            project_shard(
+                reinterpret_cast<BF16 *>(x), reinterpret_cast<BF16 *>(weights) + ColsPerPe * pe,
+                reinterpret_cast<float *>(partial) + ColsPerPe * pe
             );
             pipe_sync();
-            if (mode == Mode::Normalize)
-                rmsnorm_shard(
-                    value + pe * ColsPerPe, reinterpret_cast<float *>(weights + 65536) + pe * ColsPerPe,
-                    reinterpret_cast<BF16 *>(base + layout.result[b]) + pe * ColsPerPe
-                );
-            else if (mode == Mode::Cache)
-                write_main_row(
-                    base, layout, block, pe, b, value, reinterpret_cast<uint64_t>(field(3 + b)), weights,
-                    reinterpret_cast<const float *>(params[1])
-                );
+            group.sync();
         }
-        pipe_sync();
-        group.sync();
-        if (mode != Mode::Cache) continue;
-        if (!pe && row != Missing) {
-            const auto &col = *reinterpret_cast<const c1_compressor::Table<8> *>(ws + c1_compressor::ColTblOff);
-            wse::alltoall(args, col.group, col.buffers, 128u);
+        if (phase(5 * b + 3)) {
+            if (!pe) {
+                const auto &tbl =
+                    *reinterpret_cast<const c1_compressor::Table<ComputeCores> *>(ws + c1_compressor::ReduceTblOff);
+                wse::allreduce<float>(args, tbl.group, tbl.buffers, c1_compressor::ReducePayload, wse::ReduceOp::SUM);
+            }
+            pipe_sync();
+            block.sync();
         }
-        pipe_sync();
-        group.sync();
+        if (phase(5 * b + 4)) {
+            if (row != Missing) {
+                auto *value = reinterpret_cast<float *>(ws + c1_compressor::ReduceDstOff) + row * Channels;
+                peer::copy_bytes(
+                    partial + (row * Channels + pe * ColsPerPe) * sizeof(float), value + pe * ColsPerPe,
+                    ColsPerPe * sizeof(float)
+                );
+                pipe_sync();
+                if (mode == Mode::Normalize)
+                    rmsnorm_shard(
+                        value + pe * ColsPerPe, reinterpret_cast<float *>(weights + 65536) + pe * ColsPerPe,
+                        reinterpret_cast<BF16 *>(base + layout.result[b]) + pe * ColsPerPe
+                    );
+                else if (mode == Mode::Cache)
+                    write_main_row(
+                        base, layout, block, pe, b, value, reinterpret_cast<uint64_t>(field(3 + b)), weights,
+                        reinterpret_cast<const float *>(params[1])
+                    );
+            }
+            pipe_sync();
+            group.sync();
+        }
+        if (phase(5 * b + 5)) {
+            if (mode != Mode::Cache) continue;
+            if (!pe && row != Missing) {
+                const auto &col = *reinterpret_cast<const c1_compressor::Table<8> *>(ws + c1_compressor::ColTblOff);
+                wse::alltoall(args, col.group, col.buffers, 128u);
+            }
+            pipe_sync();
+            group.sync();
+        }
     }
 }
 }  // namespace

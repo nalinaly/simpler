@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include "../../../../common/communication/phases.h"
 #include <array>
 #include <vector>
 #include <stdexcept>
@@ -60,7 +61,7 @@ inline void deploy(const Shards &x, const Shards &features, const Cores &cores) 
     }
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(80);
-    rt_submit_wse_task(230, invocation, spec);
+    phases::submit(230, 230, invocation, spec);
     if (rt_is_fatal()) throw std::runtime_error("target_hidden submission failed");
 }
 }  // namespace dsv41::target_hidden

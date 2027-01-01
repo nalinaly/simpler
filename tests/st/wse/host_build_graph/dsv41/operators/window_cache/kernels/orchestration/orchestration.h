@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include "../../../../common/communication/phases.h"
 #include <functional>
 #include <algorithm>
 #include "orchestration_api.h"
@@ -174,7 +175,7 @@ inline void compute(
     }
     CoreTaskArgs compute;
     compute.launch_spec.set_block_num(computation.size());
-    rt_submit_wse_task(20, compute, prepare);
+    phases::submit(20, 20, compute, prepare);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit window_cache task");
 }
 
@@ -244,7 +245,7 @@ inline void replicate(const Groups &graph, const Fields &args) {
     replicate.launch_spec.set_block_num(replicas.size());
     replicate.launch_spec.set_require_sync_start(true);
     graph(group, members, true);
-    rt_submit_wse_task(221, replicate, launch);
+    phases::submit(221, 221, replicate, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit window_cache task");
 }
 

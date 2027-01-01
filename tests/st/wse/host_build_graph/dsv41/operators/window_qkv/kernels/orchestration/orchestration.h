@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include "../../../../common/communication/phases.h"
 #include <functional>
 #include <algorithm>
 #include "orchestration_api.h"
@@ -131,7 +132,7 @@ inline void project_query(const Groups &, const Fields &f, const std::array<Tens
     }
     CoreTaskArgs args;
     args.launch_spec.set_block_num(blocks.size());
-    rt_submit_wse_task(kernel_id(f.compensated), args, launch);
+    phases::submit(17, kernel_id(f.compensated), args, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit window_qkv task");
 }
 
@@ -184,7 +185,7 @@ inline void project_kv(const Groups &graph, const Fields &f, const std::array<Te
     args.launch_spec.set_require_sync_start(true);
     prepare_kv_reduce(placements, frames);
     graph(group, members, true);
-    rt_submit_wse_task(18, args, launch);
+    phases::submit(18, 18, args, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit window_qkv task");
 }
 

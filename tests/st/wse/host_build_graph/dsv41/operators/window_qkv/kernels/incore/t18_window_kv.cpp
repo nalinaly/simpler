@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include "../../../../common/communication/phase.h"
 #include "kernel.h"
 namespace {
 __attribute__((noinline)) void project_kv(unsigned pe, const KvProjectionArgs &a) {
@@ -97,6 +98,7 @@ __attribute__((noinline)) static void quantize_kv(unsigned pe, const KvProjectio
 
 extern "C" void kernel_entry(int64_t *args) {
     auto *local = bytes(args[0]);
+    const dsv41::Phase phase(args[5]);
     const unsigned group_id = args[7], pe = get_pe_id();
     auto *table_base = bytes(args[4]);
     KvProjectionArgs a{
@@ -106,25 +108,30 @@ extern "C" void kernel_entry(int64_t *args) {
         reinterpret_cast<float *>(bytes(args[3]))
     };
 
+    auto block = wse::init_block_group(args);
     const auto group = wse::init_group(args, group_id);
     pipe_sync();
     group.sync();
-    quantize_kv(pe, a);
-    pipe_sync();
-    auto block = wse::init_block_group(args);
-    block.sync();
-    project_kv(pe, a);
-    pipe_sync();
-    block.sync();
+    if (phase(1)) {
+        quantize_kv(pe, a);
+        pipe_sync();
 
-    const auto &table = *reinterpret_cast<const layout::Table<KvBlocks> *>(table_base);
-    if (!pe) wse::allreduce<float>(args, table.group, table.buffers, layout::KV_PAYLOAD, wse::ReduceOp::SUM);
-    pipe_sync();
-    block.sync();
-    peer::copy_bytes(
-        reinterpret_cast<uint8_t *>(a.partial) + pe * (layout::KV_PAYLOAD / 4),
-        table_base + (layout::KV_DST - layout::KV_TABLE) + pe * (layout::KV_PAYLOAD / 4), layout::KV_PAYLOAD / 4
-    );
-    pipe_sync();
-    block.sync();
+        block.sync();
+        project_kv(pe, a);
+        pipe_sync();
+        block.sync();
+    }
+
+    if (phase(2)) {
+        const auto &table = *reinterpret_cast<const layout::Table<KvBlocks> *>(table_base);
+        if (!pe) wse::allreduce<float>(args, table.group, table.buffers, layout::KV_PAYLOAD, wse::ReduceOp::SUM);
+        pipe_sync();
+        block.sync();
+        peer::copy_bytes(
+            reinterpret_cast<uint8_t *>(a.partial) + pe * (layout::KV_PAYLOAD / 4),
+            table_base + (layout::KV_DST - layout::KV_TABLE) + pe * (layout::KV_PAYLOAD / 4), layout::KV_PAYLOAD / 4
+        );
+        pipe_sync();
+        block.sync();
+    }
 }

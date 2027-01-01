@@ -10,6 +10,7 @@
  */
 
 #include "layout.h"
+#include "../../../../common/communication/phases.h"
 #include "../../../../layers/l0_swa/kernels/orchestration/orchestration.h"
 #include "../../../../layers/l2_c2_full/kernels/orchestration/orchestration.h"
 #include "../../../../layers/l3_c2_reuse/kernels/orchestration/orchestration.h"
@@ -52,6 +53,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) try {
     static_assert(External + 120 <= wse::ChipArgLimits::kMaxSignatureArgs);
     if (root.has_error() || root.tensor_count() != External + 120 || root.scalar_count())
         throw std::invalid_argument("invalid backbone signature");
+    phases::Scope schedule(Communication, Execution);
     rt_wse_bind_sram(External);
     if (rt_is_fatal()) throw std::runtime_error("missing receiver pools");
     auto layers = decode(root);

@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include "../../../../common/communication/phase.h"
 #include <pto/pto-inst.hpp>
 #include <array>
 #include "tensor.h"
@@ -90,6 +91,7 @@ inline uint8_t *address(const Tensor &t) {
 }  // namespace
 
 extern "C" void weights80_entry4threads(int64_t *args) {
+    const dsv41::Phase phase(args[8], dsv41::Phase::QueryShift);
     const bool owner = args[8] & 1;
     const bool projection = args[8] & 2;
     const unsigned pe = get_pe_id();
@@ -100,7 +102,7 @@ extern "C" void weights80_entry4threads(int64_t *args) {
         using namespace dsv41::indexer_head_weights;
         pipe_sync();
         group.sync();
-        if (projection) {
+        if (phase(1) && projection) {
             const auto &panel = *reinterpret_cast<const Tensor *>(args[2]);
             const auto &partial = *reinterpret_cast<const Tensor *>(args[3]);
             dsv41_li_frontend::weights_project_partial<64, 8>(
@@ -110,16 +112,18 @@ extern "C" void weights80_entry4threads(int64_t *args) {
             pipe_sync();
             block.sync();
         }
-        if (pe == 0) {
-            const auto fragments = uint32_t(uint64_t(args[8]) >> 32);
-            if (fragments >> 16 != sizeof(Table<Ranks>)) __builtin_trap();
-            const auto *table_base = dsv41::indexer_exchange::joined_input(args, 0, fragments);
-            const auto &table = *reinterpret_cast<const Table<Ranks> *>(table_base);
-            wse::reduce<float>(args, table.group, table.buffers, Payload, wse::ReduceOp::SUM);
+        if (phase(2)) {
+            if (pe == 0) {
+                const auto fragments = uint32_t(uint64_t(args[8]) >> 32);
+                if (fragments >> 16 != sizeof(Table<Ranks>)) __builtin_trap();
+                const auto *table_base = dsv41::indexer_exchange::joined_input(args, 0, fragments);
+                const auto &table = *reinterpret_cast<const Table<Ranks> *>(table_base);
+                wse::reduce<float>(args, table.group, table.buffers, Payload, wse::ReduceOp::SUM);
+            }
+            pipe_sync();
+            block.sync();
         }
-        pipe_sync();
-        block.sync();
-        if (owner) {
+        if (phase(3) && owner) {
             const auto &sum = *reinterpret_cast<const Tensor *>(args[projection ? 4 : 2]);
             const auto &output = *reinterpret_cast<const Tensor *>(args[projection ? 5 : 3]);
             dsv41_li_frontend::weights_postprocess<8>(

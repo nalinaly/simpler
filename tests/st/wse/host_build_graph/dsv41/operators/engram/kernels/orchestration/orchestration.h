@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include "../../../../common/communication/phases.h"
 #include "layout.h"
 #include <functional>
 #include <algorithm>
@@ -187,7 +188,7 @@ inline void orchestrate(const Groups &graph, const Fields &fields) {
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(blocks.size());
     invocation.launch_spec.set_require_sync_start(true);
-    rt_submit_wse_task(104, invocation, launch);
+    phases::submit(104, 104, invocation, launch, 1);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit engram task");
 }
 

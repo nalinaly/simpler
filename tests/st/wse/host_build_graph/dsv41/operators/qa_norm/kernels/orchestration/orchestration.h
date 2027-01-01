@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include "../../../../common/communication/phases.h"
 #include <functional>
 #include <algorithm>
 #include "orchestration_api.h"
@@ -147,7 +148,7 @@ inline void normalize(const Fields &f, const std::array<Tensor, 80> &qa, const s
     }
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(f.count);
-    rt_submit_wse_task(kernel_id(f.resident_norm), invocation, launch);
+    phases::submit(14, kernel_id(f.resident_norm), invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit qa_norm task");
 }
 }  // namespace dsv41::qa_norm

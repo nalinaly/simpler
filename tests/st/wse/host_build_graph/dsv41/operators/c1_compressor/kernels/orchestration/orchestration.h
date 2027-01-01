@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include "../../../../common/communication/phases.h"
 #include <array>
 #include <functional>
 #include <map>
@@ -350,7 +351,7 @@ submit_compress(Shards &shards, const Tensor *pool, Mode mode, unsigned batches,
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
     invocation.launch_spec.set_require_sync_start(true);
-    rt_submit_wse_task(Kernel, invocation, launch);
+    phases::submit(60, Kernel, invocation, launch, 0, batches);
     if (rt_is_fatal()) throw std::runtime_error("compressor submission failed");
 }
 

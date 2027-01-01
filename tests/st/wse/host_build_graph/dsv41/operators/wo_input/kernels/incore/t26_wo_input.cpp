@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include "../../../../common/communication/phase.h"
 #include "../../../../kernels/incore/kernel.h"
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
@@ -190,8 +191,10 @@ extern "C" void kernel_entry(int64_t *args) {
         return reinterpret_cast<uint8_t *>(t.buffer.addr) + t.start_offset * get_element_size(t.dtype);
     };
     const unsigned pe = get_pe_id();
+    const dsv41::Phase phase(args[12]);
     const unsigned transfers = args[12];
     if (transfers & 8u) {
+        if (!phase(1)) return;
         if (!pe) {
             const uint64_t tag = static_cast<uint64_t>(args[11]);
             const uint32_t local_core = static_cast<uint32_t>((tag >> 8) & 0xffu);
@@ -218,7 +221,7 @@ extern "C" void kernel_entry(int64_t *args) {
     auto block = wse::init_block_group(args);
     pipe_sync();
     group.sync();
-    if (transfers & 4u) {
+    if (phase(1) && (transfers & 4u)) {
         const auto &hdr =
             *reinterpret_cast<const layout::ExchangeHeader *>(arena + layout::EXCHANGE + layout::ROT_META);
         const auto &attn_group =
@@ -272,24 +275,31 @@ extern "C" void kernel_entry(int64_t *args) {
         pipe_sync();
         block.sync();
     }
-    auto *rotation = bytes(2);
-    if (transfers & 1) rotation = arena + layout::ROTATION;
-    pipe_sync();
-    block.sync();
-    auto local_head = [&](unsigned token) {
-        return reinterpret_cast<Bf16 *>((transfers & 2) ? io + layout::HEADS + token * 1024 : bytes(3 + token));
-    };
-    pack_wo_head(pe, local_head, reinterpret_cast<float *>(rotation), arena + layout::PACKET);
-    pipe_sync();
-    block.sync();
-    if (pe == 0) {
-        const auto *collective = reinterpret_cast<const wse::CollectiveGroup<layout::RANKS> *>(arena + layout::TABLE);
-        const auto *buffers =
-            reinterpret_cast<const std::array<wse::CollectiveBuffer, layout::RANKS> *>(collective + 1);
-        wse::allgather(args, *collective, *buffers, layout::PAYLOAD);
+    if (phase(2)) {
+        auto *rotation = bytes(2);
+        if (transfers & 1) rotation = arena + layout::ROTATION;
+        pipe_sync();
+        block.sync();
+        auto local_head = [&](unsigned token) {
+            return reinterpret_cast<Bf16 *>((transfers & 2) ? io + layout::HEADS + token * 1024 : bytes(3 + token));
+        };
+        pack_wo_head(pe, local_head, reinterpret_cast<float *>(rotation), arena + layout::PACKET);
+        pipe_sync();
+        block.sync();
     }
-    block.sync();
-    auto *codes = io + ((transfers & 2u) ? layout::CODES : 0);
-    unpack_wo_heads(pe, arena + layout::GATHERED, codes, codes + 32768);
-    pipe_sync();
+    if (phase(3)) {
+        if (pe == 0) {
+            const auto *collective =
+                reinterpret_cast<const wse::CollectiveGroup<layout::RANKS> *>(arena + layout::TABLE);
+            const auto *buffers =
+                reinterpret_cast<const std::array<wse::CollectiveBuffer, layout::RANKS> *>(collective + 1);
+            wse::allgather(args, *collective, *buffers, layout::PAYLOAD);
+        }
+        block.sync();
+    }
+    if (phase(4)) {
+        auto *codes = io + ((transfers & 2u) ? layout::CODES : 0);
+        unpack_wo_heads(pe, arena + layout::GATHERED, codes, codes + 32768);
+        pipe_sync();
+    }
 }

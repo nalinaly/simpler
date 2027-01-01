@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include "../../../../common/communication/phases.h"
 #include "layout.h"
 #include "../../../hc_qa/kernels/orchestration/orchestration.h"
 #include "../../../window_qkv/kernels/orchestration/orchestration.h"
@@ -451,7 +452,7 @@ inline void deliver_hidden(const Groups &graph, const MlaInputs &f) {
     CoreTaskArgs launch_args;
     launch_args.launch_spec.set_block_num(N);
     launch_args.launch_spec.set_require_sync_start(true);
-    rt_submit_wse_task(229, launch_args, launch);
+    phases::submit(229, 229, launch_args, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit mla_prolog task");
 }
 
@@ -604,7 +605,7 @@ inline void deliver_qr(const Groups &graph, const MlaInputs &f) {
     CoreTaskArgs launch_args;
     launch_args.launch_spec.set_block_num(N);
     launch_args.launch_spec.set_require_sync_start(true);
-    rt_submit_wse_task(226, launch_args, launch);
+    phases::submit(226, 226, launch_args, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit mla_prolog task");
 }
 
@@ -846,7 +847,7 @@ inline void gather_query(const Groups &graph, const MlaInputs &f) {
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(N);
     invocation.launch_spec.set_require_sync_start(true);
-    rt_submit_wse_task(216, invocation, launch);
+    phases::submit(216, 216, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit MLA Query gather");
 }
 

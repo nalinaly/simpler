@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include "../../../../common/communication/phase.h"
 #include "kernel.h"
 #include <wse/collective.h>
 #include "../../../../kernels/incore/kernel.h"
@@ -82,6 +83,7 @@ static void sum_qa_chunk(uint8_t *temp, unsigned pe) {
 }
 
 extern "C" void kernel_entry(int64_t *args) {
+    const dsv41::Phase phase(args[2]);
     auto *local = address(args[0]);
     auto *temp = local + args[5];
     const unsigned pe = get_pe_id(args);
@@ -89,42 +91,48 @@ extern "C" void kernel_entry(int64_t *args) {
     auto block = wse::init_block_group(args);
     synchronize_inputs(group);
     operator_linx::invoke(args, [&] {
-        project_qa_columns(local, address(args[1]), pe);
-        pipe_sync();
-        block.sync();
-        // K201 supplies 26 statistics per 32-float row. Once write_coefficients consumes
-        // slots 0 through 24, QA staging uses all 1024 bytes including row padding.
-        write_coefficients(local, address(args[1]), pe);
-        pipe_sync();
-        block.sync();
-        const auto &gather = *reinterpret_cast<const layout::Table<FrontMembers> *>(
-            local + (layout::STAT_TABLE_OFF - layout::STATISTICS)
-        );
-        const auto &bcast = *reinterpret_cast<const layout::Table<FrontMembers> *>(
-            local + (layout::STAT_BCAST_TABLE_OFF - layout::STATISTICS)
-        );
-        constexpr uint32_t chunk = layout::STAT_PAYLOAD;
-        constexpr uint32_t slice = chunk / 4;
-        auto *staging = local + pe * slice;
-        for (uint32_t offset = 0; offset < layout::QA_PAYLOAD; offset += chunk) {
-            auto *packed = local + (layout::PACKED - layout::STATISTICS) + offset + pe * slice;
-            peer::copy_bytes(staging, packed, slice);
+        if (phase(1)) {
+            project_qa_columns(local, address(args[1]), pe);
             pipe_sync();
             block.sync();
-            if (!pe) wse::gather(args, gather.group, gather.buffers, chunk);
-            pipe_sync();
-            block.sync();
-            if (gather.group.rank() == 0) sum_qa_chunk(temp, pe);
-            pipe_sync();
-            block.sync();
-            if (!pe) wse::broadcast(args, bcast.group, bcast.buffers, chunk);
-            pipe_sync();
-            block.sync();
-            peer::copy_bytes(packed, staging, slice);
+            // K201 supplies 26 statistics per 32-float row. Once write_coefficients consumes
+            // slots 0 through 24, QA staging uses all 1024 bytes including row padding.
+            write_coefficients(local, address(args[1]), pe);
             pipe_sync();
             block.sync();
         }
-        finalize(local, pe);
-        pipe_sync();
+        if (phase(2)) {
+            const auto &gather = *reinterpret_cast<const layout::Table<FrontMembers> *>(
+                local + (layout::STAT_TABLE_OFF - layout::STATISTICS)
+            );
+            const auto &bcast = *reinterpret_cast<const layout::Table<FrontMembers> *>(
+                local + (layout::STAT_BCAST_TABLE_OFF - layout::STATISTICS)
+            );
+            constexpr uint32_t chunk = layout::STAT_PAYLOAD;
+            constexpr uint32_t slice = chunk / 4;
+            auto *staging = local + pe * slice;
+            for (uint32_t offset = 0; offset < layout::QA_PAYLOAD; offset += chunk) {
+                auto *packed = local + (layout::PACKED - layout::STATISTICS) + offset + pe * slice;
+                peer::copy_bytes(staging, packed, slice);
+                pipe_sync();
+                block.sync();
+                if (!pe) wse::gather(args, gather.group, gather.buffers, chunk);
+                pipe_sync();
+                block.sync();
+                if (gather.group.rank() == 0) sum_qa_chunk(temp, pe);
+                pipe_sync();
+                block.sync();
+                if (!pe) wse::broadcast(args, bcast.group, bcast.buffers, chunk);
+                pipe_sync();
+                block.sync();
+                peer::copy_bytes(packed, staging, slice);
+                pipe_sync();
+                block.sync();
+            }
+        }
+        if (phase(3)) {
+            finalize(local, pe);
+            pipe_sync();
+        }
     });
 }

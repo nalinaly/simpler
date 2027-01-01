@@ -13,6 +13,7 @@
 
 #include "../../../../kernels/incore/kernel.h"
 #include "../orchestration/layout.h"
+#include "../../../../common/communication/phase.h"
 #include <pto/pto-inst.hpp>
 
 namespace dsv41_qli_topk {
@@ -745,10 +746,11 @@ inline void score_stripe(
     const uint32_t *pages, const uint32_t *candidates, BF *scores, int32_t *indices, unsigned pe,
     const wse::BlockGroup &block, uint8_t *keys = nullptr, uint8_t *scales_base = nullptr
 ) {
+    const dsv41::Phase phase(args[dsv41::retrieval::ScanFields]);
     if (!slice.rows) return;
     if (slice.rows > p.rows) __builtin_trap();
     dsv41_qli_topk::QueryTile q;
-    q.load(query + p.member.token * p.query_stride, weight);
+    if (phase(2)) q.load(query + p.member.token * p.query_stride, weight);
     const auto &cfg = comm->config;
     if (cfg.is_remote_reader) {
         if (p.codes == dsv41::retrieval::Absent || p.scales == dsv41::retrieval::Absent) __builtin_trap();
@@ -760,7 +762,7 @@ inline void score_stripe(
             const bool observe = p.member.roles & Role::Observe;
             const auto rows = remaining < 128 ? remaining : 128u;
             const auto valid = observe ? (rows + 7) & ~7u : rows;
-            if (!pe) {
+            if (phase(1) && !pe) {
                 auto &req = comm->reader_req;
                 uint32_t expected_bytes = 0;
                 unsigned cnt = 0;
@@ -789,6 +791,7 @@ inline void score_stripe(
             }
             pipe_sync();
             block.sync();
+            if (!phase(2)) return;
             if (valid != 128 && !(p.member.roles & Role::Prepadded)) {
                 pad(codes, scales, valid, pe);
                 pipe_sync();
@@ -800,6 +803,7 @@ inline void score_stripe(
         }
         return;
     }
+    if (!phase(2)) return;
     if (!keys || !scales_base) __builtin_trap();
     for (unsigned base = slice.first; base < slice.end; base += 16) {
         const unsigned done = 8 * (base - slice.first);
@@ -900,7 +904,7 @@ inline Totals gather(int64_t *args, const Plan &p, const CommArena *comm, const 
         total.positions += n;
         total.blocks += blocks;
     }
-    if (!pe && (flags & Role::Gather)) {
+    if (dsv41::Phase(args[dsv41::retrieval::ScanFields])(3) && !pe && (flags & Role::Gather)) {
         const auto &cfg = comm->config;
         if (!cfg.has_gather) __builtin_trap();
         if (flags & Role::Merge) {
@@ -968,13 +972,14 @@ run(int64_t *args, CommArena *comm, const Plan &p, uint8_t *frame, uint8_t *quer
     auto *scratch = reinterpret_cast<Scratch<C> *>(frame + p.scratch);
     if (p.capacity != C || reinterpret_cast<uintptr_t>(scratch) % alignof(Scratch<C>)) __builtin_trap();
     const auto slice = span(p.member.visible, p.member.stripe, candidates);
-    if (slice.rows) {
+    const dsv41::Phase phase(args[dsv41::retrieval::ScanFields]);
+    if (slice.rows && phase.id <= 2) {
         auto *scores = reinterpret_cast<BF *>(frame + p.scores);
         auto *ids = candidates ? reinterpret_cast<int32_t *>(scores) - p.rows : nullptr;
         score_stripe(
             args, comm, p, slice, frame, query, weight, pages, candidates, scores, ids, pe, block, keys, scales_base
         );
-        select_local(p, slice, frame, scores, ids, *scratch, pe, block);
+        if (phase(2)) select_local(p, slice, frame, scores, ids, *scratch, pe, block);
     }
     const auto flags = p.member.roles;
     if (flags & Role::Gather) {
@@ -987,7 +992,7 @@ run(int64_t *args, CommArena *comm, const Plan &p, uint8_t *frame, uint8_t *quer
         pipe_sync();
         group.sync();
     }
-    if (flags & Role::Merge) {
+    if (phase(4) && (flags & Role::Merge)) {
         auto *ids = reinterpret_cast<int32_t *>(frame + p.compact_ids);
         auto *scores = reinterpret_cast<BF *>(frame + p.compact_scores);
         const bool cutoff = !(flags & Role::C1);
@@ -1083,14 +1088,15 @@ inline void select(
     auto *query = field<uint8_t>(args, 1);
     auto *weight = field<BF>(args, 2);
     auto *pages = field<uint32_t>(args, 3);
-    if (comm->config.is_remote_reader)
+    const dsv41::Phase phase(args[ScanFields]);
+    if (phase.id <= 2 && comm->config.is_remote_reader)
         score_stripe(args, comm, p, slice, frame, query, weight, pages, nullptr, local_scores, nullptr, pe, block);
-    else
+    else if (phase(2))
         score_local(
             p, slice, frame, query, weight, pages, local_scores, pe, block, field<uint8_t>(args, 4),
             field<uint8_t>(args, 5)
         );
-    select_local(p, slice, frame, local_scores, nullptr, *scratch, pe, block);
+    if (phase(2)) select_local(p, slice, frame, local_scores, nullptr, *scratch, pe, block);
     if (flags & Gather) {
         pipe_sync();
         group.sync();
@@ -1101,7 +1107,7 @@ inline void select(
         pipe_sync();
         group.sync();
     }
-    if (flags & Merge) {
+    if (phase(4) && (flags & Merge)) {
         auto *ids = reinterpret_cast<int32_t *>(frame + p.compact_ids);
         auto *scores = reinterpret_cast<BF *>(frame + p.compact_scores);
         auto *header = field<int32_t>(args, 6);
