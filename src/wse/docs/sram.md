@@ -402,6 +402,9 @@ writer before readers. A blocked Core cannot skip to a later row. An early
 arrival permits reads of the delivered range. The writer may still be
 using other operands. Group reuse still requires completion.
 
+The [lightweight DDF templates](ddf.md) generate ordinary copy and reduction
+Kernels using these same Tensor waits.
+
 #### Reusing a DATA_DRIVEN Tensor across rounds
 
 The [40-round loop](../../../tests/st/wse/host_build_graph/write_notify/kernels/tensor_rounds.cpp)
