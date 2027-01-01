@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """C++17 runtime and C++23 simulator kernels share counter words across DSOs."""
 
+import ctypes
 import os
 import shlex
 import subprocess
@@ -71,6 +72,36 @@ def test_host_cpp17_and_kernel_cpp23_share_counter_words(tmp_path):
     binary = tmp_path / "main"
     subprocess.run([*host, "-std=c++17", *common, str(source), "-ldl", "-o", str(binary)], check=True, timeout=90)
     subprocess.run([str(binary), *libraries], check=True, timeout=30)
+
+
+def test_standalone_load_checker_handles_dynamic_initialization(tmp_path, monkeypatch):
+    """C++ initialization hooks must resolve even without the ASan runtime."""
+    compiler = KernelCompiler("wsesim")
+    monkeypatch.setattr(compiler, "_sanitizers", "")
+    source = tmp_path / "init.cpp"
+    source.write_text(
+        '#include "wse/sram_read_check.h"\n'
+        "static volatile int initial = 41;\n"
+        "static int value = initial + 1;\n"
+        'extern "C" int initialized() { return value; }\n'
+    )
+    library = tmp_path / "init.so"
+    subprocess.run(
+        [
+            compiler.gxx15.cxx_path,
+            "-std=c++23",
+            "-I" + str(compiler.platform_dir / "include"),
+            "-fPIC",
+            "-shared",
+            *compiler._wse_read_checks(),
+            str(source),
+            "-o",
+            str(library),
+        ],
+        check=True,
+        timeout=90,
+    )
+    assert ctypes.CDLL(str(library)).initialized() == 42
 
 
 def test_wse_default_load_checks_support_apple_linker(monkeypatch):

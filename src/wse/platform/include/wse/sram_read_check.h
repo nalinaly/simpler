@@ -46,6 +46,10 @@ extern "C" {
     WSE_LOAD_CALLBACK void __asan_load##n##_noabort(void *p) { wse::read_allowed(p, n); }
 WSE_LOAD_CALLBACK void __asan_loadN_noabort(void *p, size_t n) { wse::read_allowed(p, n); }
 WSE_LOAD_CALLBACK void __asan_handle_no_return() {}
+// GCC also brackets dynamic initialization of C++ globals. The standalone
+// SRAM load checker has no global shadow state to register or poison.
+WSE_LOAD_CALLBACK void __asan_before_dynamic_init(const char *) {}
+WSE_LOAD_CALLBACK void __asan_after_dynamic_init() {}
 
 // GCC prefixes even uninstrumented direct calls to the memory builtins.
 // An indirect call reaches libc without recursively entering these hooks.
