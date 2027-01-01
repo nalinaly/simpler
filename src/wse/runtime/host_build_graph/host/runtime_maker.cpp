@@ -751,6 +751,7 @@ bool create_scheduler_state(
                 return false;
             }
             plan.mode = launches[ref]->mode;
+            plan.reuse_tensor_args = launches[ref]->reuse_tensor_args;
             if (const auto *error = wse::launch_mode_error(
                     plan.mode, registered_modes[kernel], plan.sync_start, !launches[ref]->groups.empty()
                 )) {

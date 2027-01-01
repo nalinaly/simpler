@@ -50,6 +50,7 @@ struct WseNodePlan {
     uint64_t waits_offset;
     // Indices into the submission's declarations, captured when this task was submitted.
     uint32_t group_count;
+    uint32_t reuse_tensor_args{};
     uint64_t groups_offset;
 };
 static_assert(sizeof(WseNodePlan) == 64);

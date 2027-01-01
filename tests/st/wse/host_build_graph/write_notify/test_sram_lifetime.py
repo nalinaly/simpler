@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import DataType, RunPreparationRefused
+from simpler.task_interface import DataType, RunPreparationRefused, TaskArgs, TensorArgType
 
 from tests.st.wse.host_build_graph import scene_helpers as scenes
 from tests.st.wse.host_build_graph.scene_helpers import build_callable, byte_args, capture_config
@@ -661,3 +661,36 @@ def test_local_reuse_with_dma(tmp_path, st_platform, st_device_ids):
     assert first["reused_from"] == [second["storage_id"]] and not second["reused_from"]
     assert stamp(2, 5) < stamp(3, 16) < stamp(3, 36) < stamp(0, 16)
     assert stamp(0, 16) < stamp(0, 36) < stamp(0, 28) < stamp(1, 16)
+
+
+def test_repeated_phase_arguments(tmp_path, st_platform, st_device_ids):
+    """Same Tensor descriptors can serve 22 phases while their scalars stay distinct."""
+    program = build_callable(
+        st_platform,
+        Path(__file__).parent / "kernels",
+        "phase_arguments.cpp",
+        [D.INOUT, D.SCALAR],
+        [("phase_write.cpp", [D.INOUT, D.SCALAR])],
+        pools=((0, 4096),),
+    )
+    with scenes.dma_worker(st_platform, st_device_ids[0], gated=False) as (worker, _):
+        memory = worker.device_memory()
+        handle = worker.register(program)
+        slots = [memory.alloc_local([0], shape=(1024,), dtype=DataType.UINT8)[0] for _ in range(2)]
+        for i, slot in enumerate([*slots, slots[0]]):
+            args = TaskArgs()
+            args.add_tensor(slot.tensor((1024,), DataType.UINT8), TensorArgType.INOUT)
+            args.add_scalar(int(i > 0))
+            initial = 10 * i
+            worker.copy_to(slot, bytearray([initial]) * 1024)
+            path = tmp_path / str(i)
+            path.mkdir()
+            worker.submit(handle, args, capture_config(path)).wait(timeout=60)
+            actual = bytearray(1024)
+            worker.copy_from(actual, slot)
+            assert actual == (bytearray(range(initial + 1, initial + 23)) + bytearray([initial]) * 490) * 2
+            report = json.loads((path / "wse_sram.json").read_text())
+            sections = [r for r in report["sections"] if r["owner"] == 0]
+            assert sum(r["name"] == "tensors" for r in sections) == (2 if i else 44)
+            assert sum(r["name"] == "scalars" for r in sections) == 44
+        memory.free_local(slots)

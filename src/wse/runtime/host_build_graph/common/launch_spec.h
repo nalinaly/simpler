@@ -40,6 +40,9 @@ struct WseLaunchSpec {
     std::vector<const CoreTaskArgs *> block_args;
     std::vector<uint32_t> group_ids;
     WseKernelMode mode{WseKernelMode::MULTI_THREAD};
+    // This Kernel treats Tensor descriptors as immutable across invocations.
+    // Tensor payloads and each invocation's scalars retain normal semantics.
+    bool reuse_tensor_args{false};
 };
 
 // A managed SRAM root can become readable before its writer retires.

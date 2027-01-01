@@ -71,6 +71,8 @@ inline TaskOutputTensors submit(
     if (program.stages().size() == 1) return rt_submit_wse_task(kernel, args, placement);
     if (placement.block_args.empty()) throw std::invalid_argument("missing phase block bindings");
     auto launch = placement;
+    // Each phase changes one control scalar and writes only the Tensor data.
+    launch.reuse_tensor_args = true;
     for (const auto &stage : program.stages()) {
         std::vector<CoreTaskArgs> blocks(placement.block_args.size());
         for (size_t i = 0; i < blocks.size(); ++i) {

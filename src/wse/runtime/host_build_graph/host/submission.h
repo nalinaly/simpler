@@ -30,6 +30,7 @@ struct WseGroupDefinition {
 struct WseKernelLaunch {
     WseKernelMode mode{WseKernelMode::MULTI_THREAD};
     bool shared_arguments{};
+    bool reuse_tensor_args{};
     std::vector<uint32_t> groups;
     std::vector<WseBlockArguments> blocks;
 };

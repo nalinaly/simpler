@@ -812,6 +812,9 @@ struct WseRun {
             if (bytes) throw std::invalid_argument("invalid WSE Tensor threshold");
         const auto checks = ready_checks(*d, source_plans, calendar, rows, indices, notifications);
         const std::vector<uint32_t> no_checks;
+        // Consecutive phases on one Core often differ only in their scalars.
+        // Cache one already validated, immutable descriptor list per Core.
+        std::vector<const wse::Work *> last_arguments(cores);
         uint64_t next_output = 0;
         auto check_counter_alias = [&](uint64_t address, uint64_t bytes) {
             const auto it = counter_ranges.upper_bound(address);
@@ -1031,27 +1034,41 @@ struct WseRun {
                 } else {
                     first_work[core] = &work;
                 }
-                work.tensors_offset = image.allocate<Tensor>(core, work.tensor_count, WseSectionKind::TENSORS);
                 const auto *tensor_bytes =
                     descriptor_region(*d, placement.tensors_offset, work.tensor_count, sizeof(Tensor), alignof(Tensor));
-                for (uint32_t i = 0; i < work.tensor_count; ++i) {
-                    auto &tensor = image.at<Tensor>(core, work.tensors_offset)[i];
-                    std::memcpy(&tensor, tensor_bytes + i * sizeof(Tensor), sizeof(Tensor));
-                    if (child) {
-                        SchedulerTensorBinding bound{};
-                        if (!scheduler_graph_relocate_tensor(tensor, native_node, &bound))
-                            throw std::invalid_argument("invalid WSE Block Tensor Graph binding");
-                        tensor.buffer.addr = bound.address;
-                        tensor.buffer.size = bound.bytes;
-                        tensor.start_offset = bound.origin;
-                        tensor.address_space = bound.address_space;
+                // Child operands require instance-specific relocation. Notification
+                // bindings and scalar words always retain their own Block identity.
+                auto &previous = last_arguments[core];
+                const bool reusable = source.reuse_tensor_args && !child && !work.has_notify && work.tensor_count;
+                if (reusable && previous && previous->task != work.task && previous->task->entry == work.task->entry &&
+                    previous->output_mask == work.output_mask && previous->tensor_count == work.tensor_count &&
+                    std::memcmp(
+                        image.at<Tensor>(core, previous->tensors_offset), tensor_bytes,
+                        work.tensor_count * sizeof(Tensor)
+                    ) == 0) {
+                    work.tensors_offset = previous->tensors_offset;
+                } else {
+                    work.tensors_offset = image.allocate<Tensor>(core, work.tensor_count, WseSectionKind::TENSORS);
+                    for (uint32_t i = 0; i < work.tensor_count; ++i) {
+                        auto &tensor = image.at<Tensor>(core, work.tensors_offset)[i];
+                        std::memcpy(&tensor, tensor_bytes + i * sizeof(Tensor), sizeof(Tensor));
+                        if (child) {
+                            SchedulerTensorBinding bound{};
+                            if (!scheduler_graph_relocate_tensor(tensor, native_node, &bound))
+                                throw std::invalid_argument("invalid WSE Block Tensor Graph binding");
+                            tensor.buffer.addr = bound.address;
+                            tensor.buffer.size = bound.bytes;
+                            tensor.start_offset = bound.origin;
+                            tensor.address_space = bound.address_space;
+                        }
+                        uint64_t address = 0, bytes = 0;
+                        if (!wse::tensor_span(tensor, address, bytes))
+                            throw std::invalid_argument("invalid WSE Tensor span");
+                        validate_storage(tensor.buffer.addr, tensor.buffer.size);
+                        check_counter_alias(address, bytes);
                     }
-                    uint64_t address = 0, bytes = 0;
-                    if (!wse::tensor_span(tensor, address, bytes))
-                        throw std::invalid_argument("invalid WSE Tensor span");
-                    validate_storage(tensor.buffer.addr, tensor.buffer.size);
-                    check_counter_alias(address, bytes);
                 }
+                previous = reusable ? &work : nullptr;
                 const auto slots = work.scalar_count + (work.has_notify ? work.tensor_count : 0);
                 work.parameters_offset = image.allocate<uint64_t>(core, slots, WseSectionKind::SCALARS);
                 if (work.has_notify) {

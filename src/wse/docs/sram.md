@@ -785,7 +785,20 @@ for each distinct task it executes, and that task's `dependencies`. Each Block's
 Tensor and scalar descriptors reside with the Core that executes it. When
 `block_args` is empty, the invocation arguments are relocated once per Task
 and Core and shared read-only by its Blocks. Explicit per-Block descriptors
-remain independent. Task records reference predecessor completion signals.
+remain independent by default. Task records reference predecessor completion signals.
+
+A Kernel that treats its Tensor descriptors as immutable across calls can
+set `WseLaunchSpec::reuse_tensor_args`. For successive Tasks on the same
+Core, the executor compares the Kernel entry, output mask, descriptor count
+and all descriptor bytes. An exact match reuses the preceding list if both
+calls opted in. Scalar words still belong to the current call. Changes to
+an offset, shape or binding require a separate list. Child relocation and
+output notifications use their own descriptors. The cache is local to one
+graph preparation and never carries addresses into a later run.
+
+DSv4.1 uses this option for split phases. K134 can run 22 phases with
+the same Tensor bindings and different phase scalars. Each phase keeps
+its own access history, dependencies and Block entry.
 
 The 72-byte Block row references its data-driven conditions in the Core's
 `dependencies` section. Each Core reserves one 16-byte condition per distinct

@@ -177,6 +177,7 @@ TaskOutputTensors submit_impl(OrchContext *ctx, int32_t kernel, const CoreTaskAr
         }
         captured.mode = launch.mode;
         captured.shared_arguments = !per_block;
+        captured.reuse_tensor_args = launch.reuse_tensor_args;
         if (!launch.group_ids.empty()) {
             std::lock_guard lock(state.launches_mutex);
             std::set<uint32_t> ids;
