@@ -27,7 +27,7 @@ def test_delivery_and_reduction(tmp_path, st_platform, st_device_ids, capfd):
         Path(__file__).parent / "kernels",
         "plan.cpp",
         [D.IN, D.IN, D.IN, D.OUT, D.OUT, D.SCALAR],
-        [("../../kernels/copy.cpp", [D.IN, D.OUT]), ("sum.cpp", [D.IN, D.OUT])],
+        [("copy.cpp", [D.IN, D.OUT]), ("sum.cpp", [D.IN, D.OUT])],
         pools=tuple((c, 4096) for c in (0, 3, 4, 5)),
     )
     with dma_worker(st_platform, st_device_ids[0], gated=False) as (worker, _):
@@ -41,7 +41,7 @@ def test_delivery_and_reduction(tmp_path, st_platform, st_device_ids, capfd):
         for addr, values in zip(sources, (a, b, c)):
             worker.copy_to(addr, values)
         # One receiver needs a local contribution, the other only remote writes.
-        for mode, rows in ((0, 6), (1, 4), (2, 4), (3, 2), (4, 2)):
+        for mode, rows in ((0, 6), (1, 4), (2, 4), (3, 2), (4, 2), (5, 2)):
             args = TaskArgs()
             for src in sources:
                 args.add_tensor(src.tensor((2, 64), DataType.FLOAT32), TensorArgType.INPUT)
@@ -89,4 +89,10 @@ def test_delivery_and_reduction(tmp_path, st_platform, st_device_ids, capfd):
                     fold = next(r for r in cal["cores"][owner] if r["task"] == 1)
                     assert not fold["waits"] and len(fold["tensor_waits"]) == 3
                     assert {w["target"] for w in fold["tensor_waits"]} == {3 * 64 * 4}
+            if mode == 5:
+                # A local term on Core 0 cannot add a completion wait on Core 5.
+                remote = next(r for r in cal["cores"][5] if r.get("tensor_waits"))
+                assert not remote["waits"] and len(remote["tensor_waits"]) == 3
+                mixed = next(r for r in cal["cores"][0] if r["waits"] == [0])
+                assert mixed["task"] != remote["task"] and not mixed.get("tensor_waits")
         memory.free_local([*sources, *outputs])

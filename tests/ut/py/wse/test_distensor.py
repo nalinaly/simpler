@@ -9,10 +9,13 @@
 
 """Distributed logical values checked on the host before WSE submission."""
 
+from typing import cast
+
 import pytest
 from simpler.wse.distensor import (
     Copy,
     DistTensor,
+    Layout,
     Movement,
     OpaqueWrite,
     Shard,
@@ -182,7 +185,7 @@ def test_redistribute_rows_prefer_local_and_reject_unreduced_values():
         redistribute(src, stale)
     partial = DistTensor("projection", (2, 32), "fp32").partial([Shard(1, 0), Shard(2, 0)], axis="K", members=(1, 2))
     with pytest.raises(VerificationError, match="reduction"):
-        redistribute(partial, dst)
+        redistribute(cast(Layout, partial), dst)
 
 
 @pytest.mark.parametrize(
@@ -198,7 +201,7 @@ def test_ordered_reduction_keeps_the_declared_rank_chain(policy, steps):
     assert plan.steps == steps and plan.output == target
     assert plan.moves == (Movement(2, 5, 32, 16, 6), Movement(5, 0, 16, 0, 6), Movement(1, 4, 64, 80, 10))
     with pytest.raises(VerificationError, match="reduction"):
-        redistribute(partial, target)
+        redistribute(cast(Layout, partial), target)
     for order in ([[5, 2, 0], [4]], [[5, 2, 0], [1, 1, 4]], [[5, 2, 1], [0, 4]], [[5, 0, 2], [1, 4]], [[5, 2, 0], []]):
         with pytest.raises(VerificationError):
             partial.reduce(order=order, output=target, accumulation="bf16", lowering=policy)

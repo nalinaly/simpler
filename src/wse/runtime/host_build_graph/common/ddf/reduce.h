@@ -43,7 +43,7 @@ reduce_scatter(const std::vector<Partial> &partials, const std::vector<uint32_t>
     }
     const uint32_t frame[]{policy.members, width}, row[]{1, width};
     std::vector<Shard> outputs;
-    std::vector<Block> sends, sums;
+    std::vector<Block> sends, local_sums, remote_sums;
     sends.reserve(partials.size() * row_owners.size());
     for (uint32_t i = 0; i < row_owners.size(); ++i) {
         const auto core = row_owners[i];
@@ -55,10 +55,13 @@ reduce_scatter(const std::vector<Partial> &partials, const std::vector<uint32_t>
         auto result = rt_wse_tensor(core, TensorCreateInfo(row, 2));
         if (rt_is_fatal()) throw std::runtime_error("WSE sum allocation failed");
         outputs.push_back({core, result});
+        auto &sums = has_local_part(core, ranks) ? local_sums : remote_sums;
         sums.push_back({core, dst, result});
     }
     submit(policy.copy_kernel, sends);
-    submit(policy.sum_kernel, sums);
+    // AUTO waits apply to the entire invocation, including unrelated Blocks.
+    if (!remote_sums.empty()) submit(policy.sum_kernel, remote_sums);
+    if (!local_sums.empty()) submit(policy.sum_kernel, local_sums);
     return outputs;
 }
 }  // namespace ddf

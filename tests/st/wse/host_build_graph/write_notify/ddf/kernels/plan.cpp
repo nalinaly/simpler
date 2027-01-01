@@ -35,8 +35,9 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         ddf::submit(copy, {{3, dst, out3}});
     } else {
         // Reverse physical submission order. The logical ranks determine accumulation order.
-        const unsigned rank = mode == 3 ? 2 : 1;
-        const auto reduced = ddf::reduce_scatter({{rank, 2, c}, {1, 1, b}, {0, 0, a}}, {4, 5}, {3, copy, sum});
+        const unsigned rank = mode == 4 ? 1 : 2;
+        const unsigned first = mode == 5 ? 0 : 4;
+        const auto reduced = ddf::reduce_scatter({{rank, 2, c}, {1, 1, b}, {0, 0, a}}, {first, 5}, {3, copy, sum});
         const auto replicas = ddf::all_gather(copy, reduced, {0, 3});
         ddf::submit(copy, {{0, replicas[0], out0}, {3, replicas[1], out3}});
     }

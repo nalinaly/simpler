@@ -493,6 +493,7 @@ class OrderedPartial:
                 if previous is not None:
                     if previous.bounds != current.bounds:
                         raise VerificationError("carry crosses output shards")
+                    assert current.nbytes is not None  # _normalize binds the full byte extent.
                     moves.append(Movement(previous.core, current.core, previous.offset, current.offset, current.nbytes))
                 previous = current
             if previous is None or pending.pop(previous.bounds, None) != previous:

@@ -43,13 +43,18 @@ inline TaskId submit(int32_t kernel, const std::vector<Block> &blocks, const std
     return result.task_id();
 }
 
-namespace detail {
-// A local copy contributes no remote bytes. Mixed roots use completion edges.
-inline View receiver(uint32_t core, const TensorCreateInfo &info, const std::vector<Shard> &parts) {
-    const bool local = std::any_of(parts.begin(), parts.end(), [core](const auto &part) {
+// A local copy contributes no remote bytes. A consumer with a local
+// contributor must stay separate from independently ready remote consumers.
+inline bool has_local_part(uint32_t core, const std::vector<Shard> &parts) {
+    return std::any_of(parts.begin(), parts.end(), [core](const auto &part) {
         return part.core == core;
     });
-    auto view = rt_wse_tensor(core, info, local ? DepMode::AUTO : DepMode::DATA_DRIVEN);
+}
+
+namespace detail {
+inline View receiver(uint32_t core, const TensorCreateInfo &info, const std::vector<Shard> &parts) {
+    const auto mode = has_local_part(core, parts) ? DepMode::AUTO : DepMode::DATA_DRIVEN;
+    auto view = rt_wse_tensor(core, info, mode);
     if (rt_is_fatal()) throw std::runtime_error("WSE receiver allocation failed");
     return view;
 }
