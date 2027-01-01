@@ -133,9 +133,14 @@ inline void normalize(const Fields &f, const std::array<Tensor, 80> &qa, const s
                 win.base, win.bytes, t.buffer.addr + t.start_offset * get_element_size(t.dtype), bytes, bytes, 1
             );
         };
-        local(v[0], 20480);
-        const uint32_t rows[]{8, uint32_t(2560 / get_element_size(v[0].dtype))};
-        v[0] = v[0].reshape(rows, 2).slice(0, rank / 10, rank / 10 + 1);
+        if (phases::mode == ddf::Mode::Distributed && f.resident_norm) {
+            if (v[0].dtype != DataType::BFLOAT16 || !v[0].is_contiguous || v[0].nbytes() != 2560)
+                throw std::invalid_argument("invalid managed K14 row");
+        } else {
+            local(v[0], 20480);
+            const uint32_t rows[]{8, uint32_t(2560 / get_element_size(v[0].dtype))};
+            v[0] = v[0].reshape(rows, 2).slice(0, rank / 10, rank / 10 + 1);
+        }
         local(v[1], qa_norm_layout::result_bytes(f.publish));
         local(v[2], qa_norm_layout::gamma_bytes);
 
@@ -148,6 +153,7 @@ inline void normalize(const Fields &f, const std::array<Tensor, 80> &qa, const s
     }
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(f.count);
+    launch.local_sram_order = phases::mode == ddf::Mode::Distributed;
     phases::submit(14, kernel_id(f.resident_norm), invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit qa_norm task");
 }

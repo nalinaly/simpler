@@ -13,7 +13,7 @@
 #include "../../../../kernels/incore/kernel.h"
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
-#include <wse/collective.h>
+#include <wse/tile_send.h>
 #include "intrinsic.h"
 #include <wse/group.h>
 #include "../orchestration/layout.h"
@@ -122,9 +122,21 @@ __attribute__((always_inline)) static ScaleFields gather_scales(Col32<float> &co
     return result;
 }
 
+struct OutHeader {
+    uint32_t send_count;
+    wse::AllToAllVReceive recv;
+    wse::CollectiveGroup<80> group;
+};
+
+struct PartialOutput {
+    int64_t *args;
+    float *scratch;
+    const OutHeader *routes;
+};
+
 // 32 WO-B output channels from col, over this core's whole K128.
 __attribute__((always_inline)) static void
-wo_b_block(__fp8_e4m3 *wb, __fp8_e8m0 *sb, float *partial, unsigned col, WoBLeft &x, WoBLeftScale &xs) {
+wo_b_block(__fp8_e4m3 *wb, __fp8_e8m0 *sb, const PartialOutput &partial, unsigned col, WoBLeft &x, WoBLeftScale &xs) {
     CubeTileN8<__fp8_e4m3, 128, 32> w;
     CubeTileM32<__fp8_e8m0, 32, 4> ws;
     CubeAccumulatorM32<float, 8, 32> acc;
@@ -133,8 +145,16 @@ wo_b_block(__fp8_e4m3 *wb, __fp8_e8m0 *sb, float *partial, unsigned col, WoBLeft
     TLOAD(w, mw);
     TLOAD(ws, mws);
     TMATMUL_MX(acc, x, xs, w, ws);
-    global_tensor<float, RowMajor<8, 5120>> out(partial + col);
-    TSTORE(out, acc);
+    if (const auto *routes = partial.routes) {
+        // Each PE publishes its half of the 8 x 64 panel as soon as
+        // the projection completes. The next GEMM can run immediately.
+        if (routes->send_count != 80 * 8) throw std::invalid_argument("invalid WO fanout");
+        const auto *sends = reinterpret_cast<const wse::AllToAllVSend *>(routes + 1);
+        wse::send_columns<64>(partial.args, routes->group, sends + 8 * (col / 64), 8, col % 64, acc);
+    } else {
+        global_tensor<float, RowMajor<8, 5120>> out(partial.scratch + col);
+        TSTORE(out, acc);
+    }
 }
 
 // Physical M32 is 32 rows. ValidRow 8 matches the eight tokens and keeps the
@@ -192,7 +212,7 @@ __attribute__((always_inline)) static void wo_a_panel(
 template <bool Compensated>
 static void project(
     unsigned pe, __fp8_e4m3 *codes, __fp8_e8m0 *scales, __fp8_e4m3 *wa, __fp8_e8m0 *sa, __fp8_e4m3 *wb, __fp8_e8m0 *sb,
-    float *partial
+    const PartialOutput &partial
 ) {
     WideAcc unused, correction;
     Rounded rounded;
@@ -259,6 +279,9 @@ static void wo_entry(int64_t *args) {
     const auto size = projection < 64 ? reinterpret_cast<const Tensor *>(args[0])->nbytes() - layout::Workspace : 0;
     auto *ws = arena + size;
     auto barrier = wse::init_group(args, id);
+    auto block = wse::init_block_group(args);
+    const bool stream = (word & 2u) != 0;
+    const auto *routes = projection < 64 ? reinterpret_cast<const OutHeader *>(ws + layout::OutputPlan + 64) : nullptr;
     operator_linx::invoke(args, [&] {
         const bool transfer = size > layout::PartialBytes;
         if (phase(1) && has_exchange) {
@@ -276,7 +299,7 @@ static void wo_entry(int64_t *args) {
                 }
             }
             pipe_sync();
-            barrier.sync();
+            block.sync();
         }
         if (phase(2)) {
             if (projection < 64) {
@@ -285,24 +308,17 @@ static void wo_entry(int64_t *args) {
                     reinterpret_cast<__fp8_e8m0 *>(transfer ? arena + layout::PartialBytes + 32768 : bytes(args[2])),
                     reinterpret_cast<__fp8_e4m3 *>(bytes(args[3])), reinterpret_cast<__fp8_e8m0 *>(bytes(args[4])),
                     reinterpret_cast<__fp8_e4m3 *>(bytes(args[5])), reinterpret_cast<__fp8_e8m0 *>(bytes(args[6])),
-                    reinterpret_cast<float *>(arena)
+                    PartialOutput{args, reinterpret_cast<float *>(arena), stream ? routes : nullptr}
                 );
             }
             pipe_sync();
-            barrier.sync();
+            block.sync();
         }
         if (phase(3)) {
             if (!pe) {
-                struct OutHeader {
-                    uint32_t send_count;
-                    wse::AllToAllVReceive recv;
-                    wse::CollectiveGroup<80> group;
-                };
-                if (projection < 64) {
-                    const auto *plan = ws + layout::OutputPlan + 64;
-                    const auto &hdr = *reinterpret_cast<const OutHeader *>(plan);
-                    const auto *sends = reinterpret_cast<const wse::AllToAllVSend *>(plan + sizeof(OutHeader));
-                    wse::alltoallv(args, hdr.group, sends, hdr.send_count, hdr.recv);
+                if (routes) {
+                    const auto *sends = reinterpret_cast<const wse::AllToAllVSend *>(routes + 1);
+                    wse::alltoallv(args, routes->group, sends, stream ? 0u : routes->send_count, routes->recv);
                 } else {
                     const auto *header = bytes(args[1]);
                     const auto &group = *reinterpret_cast<const wse::CollectiveGroup<80> *>(bytes(args[2]));

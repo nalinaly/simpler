@@ -100,9 +100,11 @@ the three routed Down experts and ranks 80–119 compute the shared expert.
 The four Up→Down transfers use `wse::allgather(24/36)` over each Up group (24/24/24/36 members, fixed strides `RoutedPackStride = 100 B` / `SharedPackStride = 68 B`) followed by concurrent `wse::broadcast` from `Up ∩ Down` intersection cores to the 80/80/80/40 Down consumers.
 
 Root-only output uses root-first column order. Retaining Down shards
-for Combine uses ascending logical rank order. Each lane supplies
-one contiguous column interval to the root through `wse::gather(80/40)`. Resident
-Down shards retain all C rows. For Combine,
+for Combine uses ascending logical rank order. When full expert outputs
+are requested, each lane supplies one contiguous column interval to the
+root through `wse::gather(80/40)`. Resident DistTensor passes
+`packed_only` and skips that gather and root publication. Workspace
+reservations remain unchanged. Down shards retain all C rows. For Combine,
 one PE per expert reads the Gate origin map once and packs the eight local
 rows in token order.
 
@@ -126,7 +128,7 @@ AllToAllV delivers the three routed shards and the eight alternating
 128-byte shared rows for each destination. The shared rows land in the
 independent 1 KiB landing buffer. The kernel consumes local fields directly.
 An external Core sending all three routed shards issues three separate
-1024-byte DMA requests in slot order, even for adjacent sources. With
+1024-byte TSTORE transfers in slot order, even for adjacent sources. With
 communication arena offset W, the destinations begin at W + 16384,
 W + 17408 and W + 18432. A sender and receiver share one byte counter
 at W + 11968 + 8 × slot, where slot is the receiver's notification index.
@@ -147,10 +149,12 @@ The published outputs are contiguous BF16 `x[8,4,64]` and FP32 `pre_mix[8,4]` on
 of the 80 hidden owners. K136 joins the dense HC QA Group once at exit,
 after draining those writes.
 
-The four H `allgather` + `broadcast` exchanges read immutable Up shards and write separate expert fields.
-Together they cover all 480 PEs, as do the four Down `gather` publications. Each set of
-transfers shares one ready barrier and one completion barrier on the 120-Core
-Group. The root Core's four PEs take turns zeroing tail rows with a 16×16 BF16
+The four H `allgather` exchanges read immutable Up shards and write
+separate expert fields. Each Up rank can gather its own slot as soon
+as its local shard arrives. The corresponding `broadcast` uses the
+completed local frame at its source. Slot barriers protect scratch
+reuse. When full Down outputs are requested, the root Core's four PEs
+take turns zeroing tail rows with a 16×16 BF16
 zero Tile in M16 layout (512 B). The standalone test reads complete H views on
 the first 20 Up Cores of each expert for comparison with the exact reference.
 

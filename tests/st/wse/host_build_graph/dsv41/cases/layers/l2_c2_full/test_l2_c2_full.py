@@ -210,15 +210,15 @@ def _roles(binding, inputs, placement, remap):
         (216, 4, 3),
         (221, 4, 7),
         (138, 24, 2),
-        (101, 6, 2),
+        (101, 6, 1),
         (234, 5, 2),
-        (244, 4, 26),
+        (244, 4, 16),
     ):
         add(k, g, n)
     # The pure sender participates in the task but stays outside the compute group.
     add(134, 2, 1, orders[134][:80])
-    add(238, 4, 12, orders[238][:120])
-    add(238, 5, 3, dense)
+    add(238, 4, 10, orders[238][:120])
+    add(238, 5, 1, dense)
     if 104 in orders:
         add(104, 3, 3)
     long_context = inputs.options["index_start"] != 1
@@ -231,7 +231,7 @@ def _roles(binding, inputs, placement, remap):
             [orders[134][t * 10 + 5 * h + lane] for h in range(2) for lane in range(1, 5 if long_context else 2)],
         )
     for h in range(16):
-        add(134, 32 + h, 19, orders[134][5 * h : 5 * (h + 1)])
+        add(134, 32 + h, 12, orders[134][5 * h : 5 * (h + 1)])
     if remap:
         add(26, 0, 3, orders[26][:64])
     else:

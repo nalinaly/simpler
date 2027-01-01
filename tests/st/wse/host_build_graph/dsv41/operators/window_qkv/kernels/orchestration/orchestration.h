@@ -14,6 +14,7 @@
 #include <algorithm>
 #include "orchestration_api.h"
 #include "layout.h"
+#include "ddf/reduce.h"
 #include <array>
 #include <vector>
 
@@ -48,6 +49,7 @@ struct Fields : qa_norm::Fields,
     unsigned kv_group = 7;
     std::array<Tensor, 64> query;
     std::array<Tensor, 40> kv;
+    std::vector<Tensor> reduced_rows;
     std::array<Tensor, 96> rotation;
     std::array<Tensor, 120> models;
 };
@@ -80,7 +82,8 @@ inline void normalize(const Groups &, const Fields &f, const std::array<Tensor, 
 inline void compute(const Groups &graph, const Fields &f) {
     std::array<Tensor, 32> sums, rotations, gamma;
     for (unsigned rank = 0; rank < 32; ++rank) {
-        sums[rank] = f.kv[f.deployment.kv_index(rank)].slice(0, L::SumOffset, L::CommOffset);
+        sums[rank] = f.reduced_rows.empty() ? f.kv[f.deployment.kv_index(rank)].slice(0, L::SumOffset, L::CommOffset) :
+                                              f.reduced_rows.at(rank);
         rotations[rank] = f.rotation[24 * (rank % 4) + 16 + f.deployment.shard_index(rank) % 8];
         gamma[rank] = f.separate ? f.gamma[rank] : f.models[f.deployment.kv[rank]].slice(0, 67584, 67840);
     }
@@ -132,6 +135,7 @@ inline void project_query(const Groups &, const Fields &f, const std::array<Tens
     }
     CoreTaskArgs args;
     args.launch_spec.set_block_num(blocks.size());
+    launch.local_sram_order = phases::mode == ddf::Mode::Distributed;
     phases::submit(17, kernel_id(f.compensated), args, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit window_qkv task");
 }
@@ -140,8 +144,10 @@ inline void prepare_kv_reduce(const std::array<Placement, 40> &placements, const
 
 // K18 consumes hidden delivery on 40 cores. PE 0 reduces 16 KiB per rank,
 // then all four PEs copy their quarters back before K20 can read the sums.
-inline void project_kv(const Groups &graph, const Fields &f, const std::array<Tensor, 40> &delivered) {
+inline void project_kv(const Groups &graph, Fields &f, const std::array<Tensor, 40> &delivered) {
+    const bool distributed = phases::mode == ddf::Mode::Distributed;
     const auto group = f.kv_group;
+    std::vector<ddf::Shard> partials;
     std::vector<CoreTaskArgs> blocks(40);
     std::vector<std::array<Tensor, 5>> views(40);
     constexpr unsigned kv_body = L::CommOffset;
@@ -176,12 +182,23 @@ inline void project_kv(const Groups &graph, const Fields &f, const std::array<Te
         blocks[rank].add_input(v[1], v[2]);
         blocks[rank].add_output(v[3]);
         blocks[rank].add_inout(v[4]);
-        blocks[rank].add_scalar(rank, 0u, group);
+        if (distributed) partials.push_back({core, v[3]});
+        blocks[rank].add_scalar(uint64_t(rank) | (uint64_t(distributed) << Phase::RankShift), 0u, group);
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&blocks[rank]);
     }
     CoreTaskArgs args;
     args.launch_spec.set_block_num(blocks.size());
+    if (distributed) {
+        // K20 reads row rank/4 on the first 32 ranks. Keep the 40-rank
+        // projection order, but only replicate each row on its four readers.
+        launch.group_ids.clear();
+        launch.local_sram_order = true;
+        rt_submit_wse_task(18, args, launch);
+        if (rt_is_fatal()) throw std::runtime_error("failed to submit KV projection");
+        f.reduced_rows = ddf::reduce_scatter({229, 227}, partials, 8);
+        return;
+    }
     args.launch_spec.set_require_sync_start(true);
     prepare_kv_reduce(placements, frames);
     graph(group, members, true);

@@ -60,7 +60,8 @@ unused half of each 128-byte row with zeros and the two unused scale bytes
 per row with 127.
 
 K1 writes 768 bytes of coefficients at 48832 from slots 0–24 before
-reusing the entire 1024-byte statistics buffer for QA. For each of 40
+reusing the entire 1024-byte statistics buffer for QA. In the native
+implementation, for each of 40
 chunks, rank zero gathers all 80 FP32 shards, adds them in ascending rank
 order across four PEs and broadcasts the result. K1 then converts the
 projection to 20480 bytes of BF16 QA at 49600. The frame remains live
@@ -68,6 +69,11 @@ through the last consumers of residual, Norm, QA and coefficients.
 Communication metadata starts at 71680. Temporary storage occupies
 126976 bytes starting at 88064.
 A new placement or set of resident endpoints requires fresh work frames.
+
+Resident DistTensor stages the FP32 partials from all 80 ranks in eight
+token frames. K228 adds each frame in the same ascending order and
+rounds once to BF16. The ten QA Norm readers of each token receive
+their own row through the DDF broadcast tree.
 
 ## Draft and resident readers
 

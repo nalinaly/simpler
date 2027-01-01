@@ -338,7 +338,7 @@ extern "C" void kernel_entry(int64_t *args) {
             }
         }
         pipe_sync();
-        wse::init_group(args, ids >> 3).sync();
+        wse::init_block_group(args).sync();
     };
     operator_linx::invoke(args, [&] {
         auto dispatch = wse::init_group(args, ids >> 3);
@@ -355,7 +355,9 @@ extern "C" void kernel_entry(int64_t *args) {
                     score, pe, reinterpret_cast<__bf16 *>(x), reinterpret_cast<__bf16 *>(weight), scores
                 );
                 pipe_sync();
-                barrier.sync();
+                // PE 0 needs its own score tiles. Peer scores arrive
+                // through the reduction's per-step Ready counters.
+                wse::init_block_group(args).sync();
             }
             if (phase(3)) {
                 if (!pe) {
@@ -365,7 +367,7 @@ extern "C" void kernel_entry(int64_t *args) {
                     wse::allreduce<float>(args, *group_tbl, *bufs, 12288, wse::ReduceOp::SUM);
                 }
                 pipe_sync();
-                barrier.sync();
+                wse::init_block_group(args).sync();
             }
             if (phase(4)) {
                 gate_select(
@@ -399,7 +401,8 @@ extern "C" void kernel_entry(int64_t *args) {
             peer::zero_bytes(s + *count * 160, (cap - *count) * 160, pe);
         }
         pipe_sync();
-        dispatch.sync();
+        // The shared slot can distribute its input during routed packing.
+        wse::init_block_group(args).sync();
         if (phase(7)) transfer_dispatch();
         if (phase(8) && meta[0] == 4) {
             pack_shared_input(pe, meta, count, map, full, q, s);

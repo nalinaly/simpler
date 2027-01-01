@@ -20,7 +20,7 @@ and rotation roots are sorted by physical core. The KV roots use
 K18 binds five tensors and three scalars. It writes codes and scales in
 [0,1056) and the FP32 sum in [1088,17472) as separate outputs. The 32
 padding bytes between them stay untouched. Hidden and WKV/SKV are
-read-only. Group 7 AllReduce uses a 53248-byte area starting at 17472.
+read-only. Native Group 7 AllReduce uses a 53248-byte area starting at 17472.
 The Kernel's mutable view begins at the table, 64 bytes into that area,
 and covers the result, scratch and notification state. K20 consumes one 2048-byte row
 per writer from the first 32 KV ranks. Only ranks congruent to 3 modulo
@@ -28,6 +28,11 @@ per writer from the first 32 KV ranks. Only ranks congruent to 3 modulo
 reduction without a cache gamma or rotation field.
 
 ## Standalone and SWA
+
+Resident DistTensor replaces the Group 7 fold with a graph-level
+`reduce_scatter` for eight groups of four readers each. All 40 ranks
+contribute. The last eight do not receive rows. K20 binds the resulting
+managed row on its own Core. The native workspace reservation is retained.
 
 The independent Entry binds 64 native BF16 Query outputs, 40 KV work records,
 64 QR packets, 64 Query weights, 64 Query rotations, 40 Hidden inputs

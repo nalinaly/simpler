@@ -159,6 +159,7 @@ inline void submit_stage(const Groups &graph, const Fields &fields, bool normali
     RankViews views(Owners);
     std::vector<wse::GroupMember> members;
     Communication comm;
+    const bool project_only = !normalizing && phases::mode == ddf::Mode::Distributed;
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {group};
@@ -220,7 +221,7 @@ inline void submit_stage(const Groups &graph, const Fields &fields, bool normali
             // The K1 slice includes all four tenth panels and excludes the record padding.
             v[3] = weight.slice(0, compact::PROJECTION, compact::WEIGHT_END);
             block.add_input(v[3]);
-            block.add_scalar(rank, 0u, group);
+            block.add_scalar(uint64_t(rank) | (uint64_t(project_only) << Phase::RankShift), 0u, group);
         }
         block.add_scalar(compact::PRIVATE_BYTES - prefix);
         launch.placement.emplace_back(core);
@@ -232,10 +233,16 @@ inline void submit_stage(const Groups &graph, const Fields &fields, bool normali
         comm.write_inputs(mask, views);
     }
 
-    // Both stages require all owners at start. Submission errors propagate to the enclosing composition.
-    graph(group, members, true);
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(Owners);
+    if (project_only) {
+        launch.group_ids.clear();
+        launch.local_sram_order = true;
+        rt_submit_wse_task(Projection, invocation, launch);
+        if (rt_is_fatal()) throw std::runtime_error("failed to submit QA projection");
+        return;
+    }
+    graph(group, members, true);
     invocation.launch_spec.set_require_sync_start(true);
     phases::submit(normalizing ? 201 : 1, normalizing ? Norm : Projection, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit hc_qa task");

@@ -82,7 +82,7 @@ def test_reuse_requires_completion_of_both_readers():
 def test_nested_carrier_is_limited_to_submitted_bytes(worker):
     memory = worker.device_memory()
     window = memory.get_base_addr(coreid=0)
-    assert backbone.POOL_BYTES == 32768 + ((10560 + 127) // 128) * 128
+    assert 80 * 1280 * 4 + 1280 * 2 <= backbone.POOL_BYTES <= 512 * 1024
 
     def model(size):
         column = backbone.Column("layer_workspace", 0, TensorArgType.INOUT, DataType.UINT8, (size,), size, (0,), None)

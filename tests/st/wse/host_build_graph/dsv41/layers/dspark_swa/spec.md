@@ -22,7 +22,7 @@ All seven attend to 8 + n + 7 keys, including the last valid query. Logical
   The local Query and gathered Query use U8[8192] and U8[32768] records
   containing the original 8 and 32 rows of 512 BF16 values.
 - K201 reads X and pre_mix. K229 feeds the query stage, which writes seven temporary records outside that prefix.
-  K134 publishes on Group 2 and runs 19 reduction rounds on each of
+  K134 publishes on Group 2 and runs 12 reduction rounds on each of
   Groups 32 through 47. The two PAD half-head groups still participate.
   WO and HC FFN provide BF16 post_z[8,4,5120], BF16 xffn[8,5120] and
   FP32 coefficients[8,24]. K234 receives these three views directly.

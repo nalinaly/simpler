@@ -562,7 +562,7 @@ private:
     }
 };
 
-// Split the original DMA spans into disjoint input slots without changing the sends.
+// Split the original transfer spans into disjoint input slots without changing the sends.
 template <size_t N>
 inline void split_sources(CoreTaskArgs &block, std::array<Tensor, N> &views, const std::vector<Tensor> &sources) {
     std::vector<Tensor> parts;

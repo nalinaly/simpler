@@ -9,7 +9,7 @@ The Host uses `deploy(worker, samples, device_ids=..., build_dir=...)` as a cont
 manager. The caller owns the initialized Worker and supplies one sample and
 one set of remote expert returns for each layer. The Entry binds one
 compressed-pool GM home per Full producer, followed by the participating
-SRAM columns in `program._specs` order. The runtime appends a 43,392-byte
+SRAM columns in `program._specs` order. The runtime appends a 512 KiB
 receiver pool per active Core. All four signatures have zero scalars.
 
 | Graph | Layers | GM homes | External tensors | Including pools |
@@ -71,30 +71,56 @@ with its pool, including when a rescan replaces the selection.
 
 `deploy(..., communication="incore")` runs the original registered kernels.
 Use `communication="task"` for the explicit collective sequences in
-`common/communication/stages.h`. With `communication="distensor"` the same
+`common/communication/stages.h`. With the default `communication="distensor"` the same
 file declares the data layouts before and after each local computation.
 The DDF layout checker inserts the required conversions. For example,
-K18 produces a partial projection and consumes a replica, which requires
-an AllReduce. All modes retain the per-family kernel IDs and the same
-external tensor layout.
+K18 logically converts partial projections into replicas. DistTensor
+materializes only the replica rows read by K20. The external tensor
+layout stays the same across modes.
 
 The DistTensor `lowering` option accepts `"fused"` (default), `"split"`,
-or `"stream"`. Fused runs one native invocation per operator. Existing
-delivery kernels such as K216 remain separate. Split submits one ordinary
-WSE task per phase. Stream uses split boundaries here because these
-collectives consume a complete Core contribution before reducing it.
+or `"stream"`. All three policies generate data-driven QA and KV paths.
+
+- K1 publishes 80 FP32 partials per token to a single row owner. Eight
+  owners each receive 409,600 bytes in logical rank order. K228 folds
+  each frame in that order and rounds once to BF16. Only readers of
+  that token receive the 2,560-byte row for K14.
+- K18 projects on 40 Cores. Eight extra ranks fold into the first eight.
+  The remaining 32 exchange halves in five stages. Each stage uses K229
+  for transfers and K227 for the local sum. Two reverse exchanges put
+  one row on each of its four readers. Unused replicas are omitted.
+  Each Block only waits for its own input ranges.
+
+Fused retains one invocation per remaining native compute operator.
+K229, K226 and K216 bind the shared DDF TSTORE Kernel for their deliveries.
+K229 writes two slices per KV owner. K226 gathers codes and scales once
+and forwards the resulting 10,560 bytes through a binary tree. Each of
+K216's 16 token and head groups gathers 32 slices and forwards the frame
+along a five-Core chain. Every forwarding source is a local landing.
+The Host chooses these routes from the placement and payload size. K14
+and K17 retire their local outputs in Calendar order before the gather
+Blocks on the same Core. Split submits an ordinary WSE task per native
+phase. Stream uses split boundaries for reductions that consume a
+complete Core contribution before reducing it.
 
 Each split task reuses the operator's typed block arguments and the
 registered kernel entry. One byte in a control scalar selects its phase.
 The scratch tensor carries intermediate results between tasks. The runtime
-retains all operand views through their final binding. The sender calls
-and the local waits still belong to the native collective implementation.
+retains all operand views through their final binding. Internal reductions and indexed exchanges
+retain their native partner order. Each store updates the destination
+counter after it completes.
+The Indexer Post exchange starts its private senders and receivers together.
+KV and sparse attention each wait for their own managed input Blocks.
 
 - K104 uses its retired lookup packet for the rounded value across the
   statistics reduction.
-- K134 saves FP32 logits in the consumed query slice. Eight rounds each
-  gather four heads and consume that landing before the next round.
-  This keeps the 40 KiB sparse attention gather buffer unchanged.
+- K134 saves FP32 logits in the consumed query slice. After PV, the
+  eight four-head gathers alternate the 40 KiB landing and the retired
+  query area. Fused overlaps each gather with the preceding local fold.
+- Fused WO-B writes each completed tile directly to the row owner.
+  The receiver retains the original rank order and rounding points.
+- The resident FFN publishes packed Down shards directly to Combine.
+  A standalone invocation still produces the requested full expert outputs.
 - K138 splits request, local scoring, gather, merge, return and replication
   for the resident model and the 640-position generation probe. Standalone
   scans requiring multiple panels per stripe keep the native panel loop.
@@ -156,8 +182,9 @@ Remaining workspace and model segments start at 128-byte
 boundaries. No layer reuses a sibling's scratch or notification area.
 
 The test reconstructs the live reservations and pool intervals from
-`wse_sram.json` and matches the 7360 intermediate values against actual
-calendar views and dependencies. It checks the runtime reserve separately.
+`wse_sram.json` and matches all 24,320 DistTensor allocations (7,360
+in native modes) against calendar views and dependencies. It checks
+the runtime reserve separately.
 WO/HC partitions its own workspace for packed inputs, projection scratch,
 reduction scratch and attention. These values stay inside the graph.
 WO uses local Cores 10 through 29 on each reticle. Ten projection shards
@@ -187,7 +214,7 @@ Leave `DSV41_PROFILE` unset or provide the matching 160 MiB profile. For
 parallel comparisons choose distinct `DSV41_MULTI_WORK` directories.
 
 ```bash
-python -m pytest 'tests/st/wse/host_build_graph/dsv41/cases/multilayers/l0_l39/test_l0_l39.py::test_backbone[task]' \
+python -m pytest 'tests/st/wse/host_build_graph/dsv41/cases/multilayers/l0_l39/test_l0_l39.py::test_backbone[distensor-fused]' \
   --platform wsesim --manual include --runtime host_build_graph --device 0 \
   --max-parallel 1 --require-pto-isa --pto-session-timeout 3900
 ```
@@ -201,6 +228,39 @@ The case writes its summary and layer report under the test workspace or `$DSV41
   `sram_bound` also charges gaps below the highest allocation on each Core. Elapsed time covers input generation through the wait.
 - `layers.jsonl` includes a checksum of x, all pre-mix replicas and route
   IDs at each layer. It reports both local and cumulative errors.
+
+For an instrumented run, set these variables before the pytest command.
+Choose a fresh output directory for each process.
+
+```bash
+export DSV41_MULTI_WORK="$(mktemp -d)"
+export SIMPLER_WSE_ACTIVITY_DIR="$DSV41_MULTI_WORK/tiles"
+mkdir -p "$SIMPLER_WSE_ACTIVITY_DIR"
+```
+
+This enables level-2 chip swimlanes and records the intervals of vector
+and matrix operations and synchronous remote TSTOREs. After the run,
+process the dispatch with the same environment.
+
+```bash
+python -m simpler_setup.tools.wse.activity \
+  --tiles "$SIMPLER_WSE_ACTIVITY_DIR" \
+  --dispatch "$DSV41_MULTI_WORK/l0_l39/dispatch" --out "$DSV41_MULTI_WORK"
+unset SIMPLER_WSE_ACTIVITY_DIR
+```
+
+`activity.json` reports nanoseconds from the first kernel start to the
+last kernel exit. `overlap` divides the intersection of chip-wide
+arithmetic and remote-store interval unions by the remote-store union.
+It excludes waits, local stores, GM and plain copies. Simultaneous stores
+count once. `matrix_only_overlap` excludes all vector operations from
+the numerator. `store_weighted_overlap` counts each store's duration.
+`active_overlap` discards an entire arithmetic call if its thread CPU
+duration is shorter than wall time, keeping every store. This conservative
+cross-check can discard substantial work on a preempted host. All three
+measure CPU simulation with instrumentation. They cannot predict hardware
+time. `lanes.npz` contains binned PE durations per Core and a source by
+destination matrix of bytes. The ratios use unbinned events.
 
 Before launch a CPU recurrence generates remote expert returns and an
 independent reference. After the wait a second CPU pass uses the actual

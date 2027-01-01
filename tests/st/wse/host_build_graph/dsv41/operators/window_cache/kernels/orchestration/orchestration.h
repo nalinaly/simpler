@@ -145,7 +145,7 @@ inline void compute(
         auto &op = computation[rank];
         const unsigned row = rank / 4;
         if (row < fields.valid_rows) {
-            v[0] = input_row(sums[rank], row, 512);
+            if (sums[rank].nbytes() != 512 * sizeof(float)) v[0] = input_row(sums[rank], row, 512);
             if (rank % 4 == 3) {
                 v[1] = input_row(rotations[rank], row, 64);
                 op.add_input(v[0], v[1]);

@@ -465,7 +465,9 @@ def _members(devices, cores):
 
 
 def _ffn_group_round_count(keep_down_shards):
-    return 26 + int(keep_down_shards)
+    # Entry, four Up slots, Down start and publication, eight gather
+    # rounds and a final join. Packed Down adds one publication.
+    return 16 + int(keep_down_shards)
 
 
 def _check_packed_down(rounds, devices, *, keep_down_shards, first_combine, cores=None):
@@ -561,7 +563,8 @@ def check_attention_groups(path, devices):
             (device,), range(5 * head, 5 * head + 5)
         )
         observed[device, head] += 1
-    assert observed == Counter({(d, h): 20 for d in devices for h in range(16)})
+    # Four statistics rounds, eight alternating landings, local publication.
+    assert observed == Counter({(d, h): 13 for d in devices for h in range(16)})
 
 
 def _external_senders(primary, candidates):
@@ -712,7 +715,7 @@ def _check_paged_attention(rounds, devices, cores):
             assert members == _members((device,), flat[5 * head : 5 * head + 5])
             reductions[device, head] += 1
     assert publications == 1
-    assert reductions == Counter({(device, head): 19 for head in range(16)})
+    assert reductions == Counter({(device, head): 12 for head in range(16)})
 
 
 def _check_dispatch(binding, layer, path, expected):

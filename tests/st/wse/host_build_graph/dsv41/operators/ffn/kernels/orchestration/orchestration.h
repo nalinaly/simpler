@@ -56,6 +56,7 @@ struct ExpertInputs : gate::stage::Fields {
     const Tensor &model_at(unsigned c) const { return models[column(c)]; }
     const Tensor &workspace_at(unsigned c) const { return workspace[column(c)]; }
     bool resident = false;
+    bool packed_only = false;
     std::array<unsigned, 120> expert_sites = [] {
         std::array<unsigned, 120> cores{};
         for (unsigned b = 0; b < 120; ++b)
@@ -198,6 +199,8 @@ inline void bind_graph(TailInputs &tail, const Row &row, Activation &output) {
     f.c2_gate = row.variant.c2_gate;
     f.projection = graph_projection(row.variant.compensated_ffn);
     f.keep = true;
+    // The resident backbone only exports packed shards to K136.
+    f.packed_only = Row::managed && phases::mode == ddf::Mode::Distributed;
     if constexpr (!Row::rotated_wo) {
         tail.wo.projection_group = row.projection_group;
         tail.wo.hc_group = row.hc_group;
@@ -427,7 +430,7 @@ inline void submit_experts(const Groups &graph, const ExpertInputs &f) {
         launch.placement.emplace_back(c);
         auto &task = blocks[r];
         auto &v = views[r];
-        const bool root = r % 30 == 0;
+        const bool root = !f.packed_only && r % 30 == 0;
         const bool extra = f.standalone && extra_counts(r);
         // Root ranks 0, 30, 60 and 90 own full outputs. Each optional tensor displaces a workspace
         // slice from the six arguments. The last slice includes all writable scratch.
@@ -464,9 +467,9 @@ inline void submit_experts(const Groups &graph, const ExpertInputs &f) {
         }
         task.add_scalar(
             capacity, unsigned(keep), c | (slot << 8), f.dispatch_group, r, unsigned(f.standalone), local_slot,
-            layout.activation
+            layout.activation, unsigned(f.packed_only)
         );
-        for (unsigned i = 0; i < 6; ++i)
+        for (unsigned i = 0; i < 5; ++i)
             task.add_scalar(0ull);
         launch.block_args.push_back(&task);
     }
@@ -480,6 +483,7 @@ inline void submit_experts(const Groups &graph, const ExpertInputs &f) {
         if (roles.up_count == 24) tables.up_allgather<24>(roles);
         else tables.up_allgather<36>(roles);
         tables.intersection_broadcasts(roles);
+        if (f.packed_only) continue;
         if (roles.columns == 80) tables.down_gather<80>(roles);
         else tables.down_gather<40>(roles);
     }
@@ -968,8 +972,8 @@ CombinePlan::encode_sender(unsigned index, unsigned core, const std::vector<Send
     const auto notify = static_cast<uint32_t>(address);
     auto &entry = table.entries[table.count++];
     entry = {core, 0, notify};
-    // External routed slots 0, 1 and 2 each use four 256-byte input views and one 1024-byte DMA.
-    // All three sends share a 3072-byte notification threshold. A shared sender issues one 2048-byte DMA.
+    // External routed slots 0, 1 and 2 each use four 256-byte input views and one 1024-byte TSTORE transfer.
+    // All three sends share a 3072-byte notification threshold. A shared sender issues one 2048-byte TSTORE transfer.
     for (unsigned i = 0; i < sends.size(); ++i) {
         const auto &send = sends[i];
         const auto bytes = send.source.nbytes();

@@ -24,7 +24,7 @@ equal-width runs. The plan retains every move, including repeated reads.
 On a Core with more fixture outputs than slots, output views used by QR
 come first in the same root order as the QR reads. A four-row query can
 therefore consume the first half of an eight-row batch even when the
-fixture transfers the other half first. The DMA table and transfer order
+fixture transfers the other half first. The transfer table and transfer order
 are unchanged. Fields beyond the signature remain private to the plan.
 
 QB and RoPE enumerate the same outbound intervals by increasing offset

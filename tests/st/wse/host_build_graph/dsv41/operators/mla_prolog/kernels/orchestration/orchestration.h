@@ -11,6 +11,7 @@
 #pragma once
 #include "../../../../common/communication/phases.h"
 #include "layout.h"
+#include "ddf/ddf.h"
 #include "../../../hc_qa/kernels/orchestration/orchestration.h"
 #include "../../../window_qkv/kernels/orchestration/orchestration.h"
 #include <array>
@@ -86,7 +87,8 @@ inline void orchestrate_q(const Groups &graph, MlaInputs &f);
 
 inline Tensor receiver(unsigned core, uint32_t bytes) {
     const uint32_t shape[]{bytes};
-    auto view = rt_wse_tensor(core, TensorCreateInfo(shape, 1, DataType::UINT8));
+    const auto mode = phases::mode == ddf::Mode::Distributed ? DepMode::DATA_DRIVEN : DepMode::AUTO;
+    auto view = rt_wse_tensor(core, TensorCreateInfo(shape, 1, DataType::UINT8), mode);
     if (rt_is_fatal()) throw std::runtime_error("MLA pool allocation failed");
     return view;
 }
@@ -119,7 +121,30 @@ inline void orchestrate_kv(const Groups &graph, MlaInputs &f) { window_qkv::proj
 inline void orchestrate_update(const Groups &graph, MlaInputs &f) { window_qkv::compute(graph, f.w); }
 
 // K1 produces QA in the HC frame. K14 writes 132 bytes per rank for K226 and query projection.
-inline void orchestrate_projection(const Groups &graph, MlaInputs &f) { hc_qa::orchestrate_projection(graph, f.hc); }
+inline void orchestrate_projection(const Groups &graph, MlaInputs &f) {
+    hc_qa::orchestrate_projection(graph, f.hc);
+    if (!f.managed || phases::mode != ddf::Mode::Distributed) return;
+    // Each token has ten K14 readers. Gather FP32 contributions once
+    // in logical rank order, round once, then replicate just this row.
+    constexpr uint32_t width = 1280, bytes = width * sizeof(float);
+    for (unsigned token = 0; token < 8; ++token) {
+        const auto first = token * 10;
+        const auto root = f.hc.cores[first];
+        const auto start = hc_qa::compact::PACKED + token * bytes;
+        std::vector<ddf::Shard> parts, peers;
+        for (unsigned r = 0; r < f.hc.cores.size(); ++r)
+            parts.push_back({f.hc.cores[r], f.hc.frame[r].slice(0, start, start + bytes)});
+        auto frame = ddf::gather(229, parts, root);
+        for (unsigned r = first; r < first + 10; ++r) {
+            f.qa[r] =
+                rt_wse_tensor(f.hc.cores[r], TensorCreateInfo(&width, 1, DataType::BFLOAT16), DepMode::DATA_DRIVEN);
+            if (rt_is_fatal()) throw std::runtime_error("QA receiver allocation failed");
+            if (r != first) peers.push_back({f.hc.cores[r], f.qa[r]});
+        }
+        ddf::submit(228, {{root, frame, f.qa[first]}});
+        ddf::all_gather_into(229, {{root, f.qa[first]}}, peers);
+    }
+}
 inline void orchestrate_qa(const Groups &graph, MlaInputs &f) { window_qkv::normalize(graph, f.w, f.qa); }
 inline void orchestrate_qr(const Groups &graph, const MlaInputs &f) { deliver_qr(graph, f); }
 inline void orchestrate_q(const Groups &graph, MlaInputs &f) { window_qkv::project_query(graph, f.w, f.qr); }
@@ -353,8 +378,17 @@ inline void check_receiver(const Tensor &view, unsigned bytes, bool managed) {
         throw std::invalid_argument("invalid MLA receiver");
 }
 
-// K229 pairs 80 sources into 40 hidden shards. All 120 blocks participate in group 4.
+// K229 pairs 80 sources into 40 hidden shards. Each owner waits for two slices.
 inline void deliver_hidden(const Groups &graph, const MlaInputs &f) {
+    if (f.managed && phases::mode == ddf::Mode::Distributed) {
+        std::vector<ddf::Block> blocks;
+        for (unsigned i = 0; i < f.norm.size(); ++i) {
+            const auto offset = (i % 2) * 1024;
+            blocks.push_back({f.hc.cores[i], f.norm[i], f.hidden[i / 2].slice(0, offset, offset + 1024)});
+        }
+        ddf::submit(229, blocks);
+        return;
+    }
     constexpr size_t N = 120;
     constexpr unsigned Targets = 40, Sources = 80;
     constexpr unsigned group = 4;
@@ -500,8 +534,19 @@ struct QrPlan {
 };
 }  // namespace detail
 
-// K226 QR: wse::gather(80, 132 B) -> root un-permute -> wse::broadcast(64, 10,560 B).
+// K226 gathers 80 QA packets and replicates the resulting frame on 64 query Cores.
 inline void deliver_qr(const Groups &graph, const MlaInputs &f) {
+    if (f.managed && phases::mode == ddf::Mode::Distributed) {
+        std::vector<ddf::Shard> pieces, replicas;
+        // The query projection reads all codes followed by all scales.
+        for (unsigned field : {0u, 128u})
+            for (unsigned i = 0; i < f.hc.cores.size(); ++i)
+                pieces.push_back({f.hc.cores[i], f.w.packet[i].slice(0, field, field ? 132 : 128)});
+        for (unsigned i = 0; i < f.qr.size(); ++i)
+            replicas.push_back({f.query_cores[i], f.qr[i]});
+        ddf::all_gather_into(226, pieces, replicas);
+        return;
+    }
     using Plan = detail::QrPlan;
     constexpr auto N = Plan::N;
     const auto group = f.hc.group;
@@ -720,8 +765,24 @@ struct QueryPlan {
 };
 }  // namespace detail
 
-// K216 Query: 16x gather(4, 8,192 B) -> 2x alltoall(8, 4,096 B) -> 16x broadcast(5 or 6, 32,768 B).
+// K216 gathers a compact Query frame for each token and head group.
 inline void gather_query(const Groups &graph, const MlaInputs &f) {
+    if (f.managed && phases::mode == ddf::Mode::Distributed) {
+        // Each half of a token requests 32 head slices on five FA Cores.
+        for (unsigned group = 0; group < 16; ++group) {
+            std::vector<ddf::Shard> pieces, replicas;
+            const auto offset = group / 2 * 1024;
+            for (unsigned h = 0; h < 32; ++h) {
+                const unsigned rank = 32 * (group % 2) + h;
+                const auto &src = f.w.query[f.w.deployment.query_index(rank)];
+                pieces.push_back({f.query_cores[rank], src.slice(0, offset, offset + 1024)});
+            }
+            for (unsigned block = group * 5; block < group * 5 + 5; ++block)
+                replicas.push_back({compact_core(f, block), f.compact[block]});
+            ddf::all_gather_into(216, pieces, replicas);
+        }
+        return;
+    }
     using Plan = detail::QueryPlan;
     constexpr auto N = Plan::N;
     constexpr auto group = Plan::group;

@@ -64,14 +64,14 @@ inline void explicit_stages(ddf::Program &plan, int op, bool index_exchange, uns
         emit({Op::Compute, Op::Reduce, Op::Compute});
         break;
     case 132:
-        emit({Op::Compute, Op::Reduce, Op::Compute, Op::Copy});
+        emit({Op::Compute, Op::Reduce, Op::Compute, Op::Broadcast});
         break;
     case 138:
-        emit({Op::Exchange, Op::Compute, Op::Gather, Op::Compute, Op::Copy, Op::AllGather});
+        emit({Op::Exchange, Op::Compute, Op::Gather, Op::Compute, Op::Broadcast, Op::AllGather});
         break;
     case 134:
         emit({Op::Exchange, Op::Compute, Op::AllGather, Op::Compute, Op::Gather, Op::Compute});
-        // The root has one four-head landing. Consume each round before reusing it.
+        // A split entry consumes each four-head landing before the next Gather.
         for (unsigned round = 0; round < 8; ++round)
             emit({Op::Gather, Op::Compute});
         break;

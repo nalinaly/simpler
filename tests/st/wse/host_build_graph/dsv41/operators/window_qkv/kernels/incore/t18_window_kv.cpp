@@ -109,9 +109,8 @@ extern "C" void kernel_entry(int64_t *args) {
     };
 
     auto block = wse::init_block_group(args);
-    const auto group = wse::init_group(args, group_id);
     pipe_sync();
-    group.sync();
+    if (phase(2)) wse::init_group(args, group_id).sync();
     if (phase(1)) {
         quantize_kv(pe, a);
         pipe_sync();

@@ -9,6 +9,7 @@
 
 """One resident forty-layer graph with an optional three-layer Target readout."""
 
+import os
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -48,7 +49,9 @@ from .. import VARIANTS, ProgramKernels, require_variants, stage_column, write_v
 CORES = tuple(30 * q + i for q in range(4) for i in range(30))
 DENSE = tuple(30 * (r % 4) + r // 4 for r in range(80))
 FA = tuple(30 * (t // 2) + 3 * (t % 2) + h + 6 * lane for t in range(8) for h in range(2) for lane in range(5))
-POOL_BYTES = 43392
+# QA roots gather 80 FP32 contributions for a token. The pool also covers
+# live delivery rows, KV reductions and cumulative per-Core counter words.
+POOL_BYTES = 512 * 1024
 
 # ── Program Build ─────────────────────
 
@@ -63,7 +66,9 @@ def build(model):
     binary = KernelCompiler("wsesim").compile_orchestration(
         "host_build_graph", str(source), build_dir=str(root), extra_include_dirs=[str(root)]
     )
-    kernels = _children(root, tuple(variants.values()), model.capture, model.engram)
+    kernels = _children(
+        root, tuple(variants.values()), model.capture, model.engram, distributed=model.communication == "Distributed"
+    )
     return build_hbg_callable(
         pools=[(core, POOL_BYTES) for core in CORES],
         signature=model.signature,
@@ -477,7 +482,7 @@ def deploy(
     dispatch_dir=None,
     boundary=None,
     capture_hidden=False,
-    communication="incore",
+    communication="distensor",
     lowering=None,
 ):
     """Hold the registration, all cache generations and each local column through terminal readback."""
@@ -493,6 +498,9 @@ def deploy(
     model.communication = modes[communication]
     model.lowering = policies[lowering]
     config = CallConfig()
+    if os.environ.get("SIMPLER_WSE_ACTIVITY_DIR"):
+        config.enable_chip_swimlane = 2
+        config.enable_dep_gen = True
     if dispatch_dir is not None:
         config.output_prefix = str(dispatch_dir)
     c2_full.preflight(worker, ())
@@ -649,10 +657,12 @@ def _geometry(col):
     return shape, strides
 
 
-def _children(root, variants, capture, lookup):
+def _children(root, variants, capture, lookup, *, distributed=False):
     compiled = {}
     children = [
-        *mla.mla_children(build_dir=root / "mla", managed=True, flash_norm=True, compiled=compiled),
+        *mla.mla_children(
+            build_dir=root / "mla", managed=True, flash_norm=True, compiled=compiled, distributed=distributed
+        ),
         *c2.c2_children(build_dir=root / "c2", graph=True, compiled=compiled),
         *c1.c1_children(build_dir=root / "c1", compiled=compiled),
         *index.index_children(build_dir=root / "index", mixed=True, compiled=compiled),

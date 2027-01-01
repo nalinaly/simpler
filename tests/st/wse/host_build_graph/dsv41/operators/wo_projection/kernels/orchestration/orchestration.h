@@ -314,8 +314,11 @@ private:
             }
             block.add_output(attention[slot]);
             const unsigned send_count = static_cast<unsigned>(in_sends[core].size());
+            // Standalone users read back the complete partial matrix.
+            const bool stream = phases::mode == ddf::Mode::Distributed && phases::policy == ddf::Lowering::Fused;
             block.add_scalar(
-                slot, projection, group, uint64_t(exchange | (send_count << 8)) | (uint64_t(core & 0xffu) << 16)
+                slot, projection, group,
+                uint64_t(exchange | (unsigned(stream) << 1) | (send_count << 8)) | (uint64_t(core & 0xffu) << 16)
             );
             pack_in_sends(block, core);
             launch.placement.emplace_back(core);

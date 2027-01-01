@@ -316,6 +316,9 @@ inline void post(const IndexInputs &f) {
     plan.bind_senders();
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(plan.launch.placement.size());
+    // Post waits for its private senders inside the Kernel. Keep all participants
+    // ahead of any other collective that occupies one of their Cores.
+    invocation.launch_spec.set_require_sync_start(phases::mode == ddf::Mode::Distributed);
     phases::submit(130, plan.kernel, invocation, plan.launch, 0, 1, true);
     if (rt_is_fatal()) throw std::runtime_error("K130 submission failed");
 }

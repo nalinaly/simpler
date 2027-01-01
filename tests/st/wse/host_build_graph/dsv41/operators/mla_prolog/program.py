@@ -38,7 +38,15 @@ from ..window_qkv import program as window_qkv
 
 
 def mla_children(
-    *, build_dir, c2_reuse=False, compensated=True, flash_norm=True, managed=False, qa_kernel=14, compiled=None
+    *,
+    build_dir,
+    c2_reuse=False,
+    compensated=True,
+    flash_norm=True,
+    managed=False,
+    qa_kernel=14,
+    compiled=None,
+    distributed=False,
 ):
     """Build the shared fixed-delivery leaves for full and reuse C2 layers."""
     root = Path(build_dir)
@@ -54,6 +62,24 @@ def mla_children(
         )
     )
     compiler = KernelCompiler("wsesim")
+    if distributed:
+
+        def child(name, inputs):
+            source = Path(__file__).parent / "kernels/incore" / name
+            binary = compiler.compile_incore(
+                str(source),
+                core_type="",
+                extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
+            )
+            return CoreCallable.build(signature=[D.IN] * inputs + [D.OUT], binary=binary)
+
+        copy = child("delivery.cpp", 1)
+        return [
+            *result,
+            *((number, copy) for number in (229, 226, 216)),
+            (227, child("combine.cpp", 2)),
+            (228, child("qa_sum.cpp", 1)),
+        ]
     for number, name in ((229, "hidden"), (226, "qr"), (216, "query_gather")):
         folder = root / f"mla_{number}"
         folder.mkdir(parents=True, exist_ok=True)

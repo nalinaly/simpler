@@ -38,7 +38,7 @@ graph pools, and 512 Scalar arguments. Both simulation profiles reserve
   crossing five-Core reduction Group, each token's active cache-pair members,
   and (in composed layers) the single whole-attention publication Group.
 - In K134, each of the sixteen five-Core attention head Groups (20 PEs) runs
-  19 reduction rounds on its own local Group. Standalone attention finishes
+  12 reduction rounds on its own local Group. Standalone attention finishes
   the final round locally, while composed layers publish all 16 roots once on
   the shared attention Group before WO reads them.
 - Enable `SIMPLER_WSE_CAPTURE_SYNC=1` for barrier evidence. Match

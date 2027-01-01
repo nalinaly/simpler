@@ -30,7 +30,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_valida
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.golden import Reference
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.inputs import make_inputs
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25.golden import nrms
-from tests.st.wse.host_build_graph.dsv41.multilayers.l0_l39.program import deploy, schedule
+from tests.st.wse.host_build_graph.dsv41.multilayers.l0_l39.program import POOL_BYTES, deploy, schedule
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -92,31 +92,47 @@ def _usage(ranges, capacity, reserve):
 
 def audit_reuse(values, calendar):
     """Prove each reuse follows every earlier Block access or a joined Task completion."""
-    ancestors = []
-    for task, waits in enumerate(calendar["waits"]):
-        parents = set(waits)
-        for parent in waits:
-            assert 0 <= parent < task, (task, parent)
-            parents.update(ancestors[parent])
-        ancestors.append(parents)
-
-    # Calendar rows retire serially only on their own Core. A smaller tick on
-    # another Core cannot replace a dependency on Task completion.
+    # Each component counts completed rows on one Core. A tensor arrival
+    # inherits the sender's prerequisites, but not the sender's retirement.
+    lanes = calendar.get("cores", ())
     rows = {}
-    for core, lane in enumerate(calendar.get("cores", ())):
-        for index, row in enumerate(lane):
-            key = (row["task"], row["block"])
+    published = defaultdict(set)
+    if lanes:
+        prior = np.zeros((len(lanes), len(lanes)), dtype=np.int32)
+        complete = np.zeros((len(calendar["waits"]), len(lanes)), dtype=np.int32)
+        started = {}
+        for _, core, index in sorted((row["tick"], c, i) for c, lane in enumerate(lanes) for i, row in enumerate(lane)):
+            row = lanes[core][index]
+            assert not index or lanes[core][index - 1]["tick"] < row["tick"], "calendar reuses SRAM out of Core order"
+            task = row["task"]
+            key = (task, row["block"])
             assert key not in rows
             rows[key] = (core, index)
+            before = prior[core]
+            for parent in calendar["waits"][task]:
+                np.maximum(before, complete[parent], out=before)
+            for wait in row.get("tensor_waits", ()):
+                owner = (wait["task"], wait["block"])
+                source = calendar["bindings"][owner[0]]["blocks"][owner[1]]
+                published[source["views"][wait["slot"]]["base"]].add(owner)
+                np.maximum(before, started[owner], out=before)
+            started[key] = before.copy()
+            before[core] = index + 1
+            np.maximum(complete[task], before, out=complete[task])
+    else:
+        ancestors = []
+        for task, waits in enumerate(calendar["waits"]):
+            parents = set(waits)
+            for parent in waits:
+                assert 0 <= parent < task
+                parents.update(ancestors[parent])
+            ancestors.append(parents)
 
     def finished(reader, writer):
-        if reader[0] in ancestors[writer[0]]:
-            return True
         if not rows:
-            return False
+            return reader[0] in ancestors[writer[0]]
         old_core, old_row = rows[reader]
-        new_core, new_row = rows[writer]
-        return old_core == new_core and old_row < new_row
+        return started[writer][old_core] > old_row
 
     # Both QR slices retain the root base, including the scale view at byte 10240.
     accesses = {v["address"]: set() for v in values}
@@ -134,7 +150,7 @@ def audit_reuse(values, calendar):
         first, last = v["first_task"], v["last_task"]
         remaining = accesses[v["address"]]
         users = {key for key in remaining if first <= key[0] <= last}
-        writers = {key for key in users if key[0] == first}
+        writers = (users & published[v["address"]]) or {key for key in users if key[0] == first}
         assert first < last and writers and any(key[0] == last for key in users), (v, users)
         remaining.difference_update(users)
         prior = slots.setdefault(v["core"], [])
@@ -142,7 +158,9 @@ def audit_reuse(values, calendar):
             if other["offset"] < v["offset"] + v["reserved"] and v["offset"] < other["offset"] + other["reserved"]:
                 missing = {reader for reader in readers if any(not finished(reader, writer) for writer in writers)}
                 assert not missing, f"Core {v['core']} task {first} reuses SRAM before tasks {sorted(missing)} complete"
-        prior.append((v, users))
+        # A published copy is covered by its readers. Their local reads
+        # must still finish before any later sender can overwrite the slot.
+        prior.append((v, users - published[v["address"]]))
     assert not any(accesses.values()), "receiver access outside its recorded lifetime"
 
 
@@ -181,9 +199,9 @@ def audit_sram(model, directory):
     assert [p["core"] for p in layout] == [30 * r + c for r in range(4) for c in range(30)]
     for p in layout:
         assert p["application_bytes"] + reserve == capacity
-        assert p["pool_reserved"] == p["pool_bytes"] == 43392
-        assert 0 <= p["counter_bytes"] <= 43392
-        ranges = [(p["pool_base"] - p["application_base"], 43392, "pool")]
+        assert p["pool_reserved"] == p["pool_bytes"] == POOL_BYTES
+        assert 0 <= p["counter_bytes"] <= len(model.steps) * 16 * 4
+        ranges = [(p["pool_base"] - p["application_base"], POOL_BYTES, "pool")]
         for entry in p["fixed_ranges"]:
             if entry["kind"] == "bound_input":
                 continue
@@ -204,14 +222,34 @@ def audit_receivers(directory, model):
         expected.update((c, 2048) for c in kv)
         expected.update((c, 10560) for c in query)
         expected.update((c, 32768) for c in range(120) if c % 30 < 30 and c % 3 != 2)
-    assert len(values) == 184 * len(model.steps)
+        if model.communication == "Distributed":
+            # Eight pre-folds, five half exchanges and a four-way replicated result.
+            for i, core in enumerate(kv[:32]):
+                sizes = [8192, 4096, 2048, 1024, 512, 8192, 4096, 2048, 1024, 2048]
+                if i < 8:
+                    sizes.extend((16384, 16384))
+                expected.update((core, size) for size in sizes)
+            expected.update((c, 2560) for c in range(120) if c % 30 < 20)
+            expected.update((30 * (rank % 4) + rank // 4, 409600) for rank in range(0, 80, 10))
+    assert len(values) == (608 if model.communication == "Distributed" else 184) * len(model.steps)
     assert Counter((v["core"], v["bytes"]) for v in values) == expected
     for v in values:
         p = pools[v["core"]]
-        assert p["bytes"] == 43392
+        assert p["bytes"] == POOL_BYTES
         assert v["address"] == p["base"] + v["offset"]
-        assert 0 <= v["offset"] and v["offset"] + v["reserved"] <= 43392
+        assert 0 <= v["offset"] and v["offset"] + v["reserved"] <= POOL_BYTES
     calendar = json.loads((directory / "calendar.json").read_bytes())
+    if model.communication == "Distributed":
+        targets = {}
+        for core, lane in enumerate(calendar["cores"]):
+            for row in lane:
+                for w in row.get("tensor_waits", ()):
+                    assert w["core"] == core and w["task"] not in row["waits"]
+                    key = core, w["counter_id"]
+                    assert targets.setdefault(key, w["target"]) == w["target"]
+        actual = {(core, i): n for core, p in pools.items() for i, n in enumerate(p["counter_values"])}
+        assert targets == actual
+        assert sum(actual.values()) == sum(v["bytes"] for v in values)
     audit_reuse(values, calendar)
     _check_mla_targets(model, values, calendar)
     _check_bindings(model, calendar)
@@ -235,6 +273,17 @@ def _check_mla_targets(model, values, calendar):
             for slot, view in enumerate(block["views"]):
                 if view["base"] in accesses:
                     accesses[view["base"]].append((task["task"], block["core"], rank, slot, view))
+
+    if model.communication == "Distributed":
+        mla = [
+            v
+            for v in values
+            if v["bytes"] in (10560, 32768)
+            or (v["bytes"] == 2048 and len(calendar["bindings"][v["first_task"]]["blocks"]) == 80)
+        ]
+        assert len(mla) == 184 * len(model.steps)
+        _check_relay_targets(model, mla, accesses, calendar)
+        return
 
     # The same physical address can hold successive layers' results.
     compact = tuple(30 * (t // 2) + 3 * (t % 2) + h + 6 * lane for t in range(8) for h in range(2) for lane in range(5))
@@ -267,6 +316,63 @@ def _check_mla_targets(model, values, calendar):
                     split = [(1, 0, 10240, version), (2, 10240, 320, version)]
                     expected.append(whole if step.family != "c2_full" and rank % 2 else split)
                 assert sorted(users.values()) == sorted(expected), (step.layer, core, size, users)
+
+
+def _check_relay_targets(model, values, accesses, calendar):
+    """Each landing has a complete set of TSTORE producers and only local consumers."""
+    rows = {(r["task"], r["block"]): r for lane in calendar["cores"] for r in lane}
+    by_core = defaultdict(list)
+    for v in values:
+        by_core[v["bytes"], v["core"]].append(v)
+        writers, readers = {}, []
+        for task, core, block, slot, view in accesses[v["address"]]:
+            if not v["first_task"] <= task <= v["last_task"]:
+                continue
+            if task == v["first_task"]:
+                assert slot == 1
+                writers[task, block] = view["offset"], view["bytes"]
+            else:
+                assert core == v["core"]
+                readers.append(rows[task, block])
+        extent = 0
+        for offset, size in sorted(writers.values()):
+            assert offset == extent
+            extent += size
+        assert extent == v["bytes"] and readers
+        consumed = set()
+        for r in readers:
+            assert v["first_task"] not in r["waits"]
+            hits = {
+                (w["task"], w["block"])
+                for w in r["tensor_waits"]
+                if w["task"] == v["first_task"] and w["core"] == v["core"]
+            }
+            assert hits and hits <= writers.keys()
+            consumed.update(hits)
+        assert consumed == writers.keys()
+    for series in by_core.values():
+        series.sort(key=lambda v: v["first_task"])
+
+    def check_tree(cores, size, degree):
+        for i, c in enumerate(cores):
+            v = by_core[size, c].pop(0)
+            blocks = calendar["bindings"][v["first_task"]]["blocks"]
+            if i == 0:
+                assert len(blocks) == (160 if size == 10560 else 32)
+            else:
+                assert {b["core"] for b in blocks} == {cores[(i - 1) // degree]}
+                assert len(blocks) <= degree
+
+    for step in model.steps:
+        query, kv, _ = model.projections[step.layer]
+        for c in kv:
+            v = by_core[2048, c].pop(0)
+            assert len(calendar["bindings"][v["first_task"]]["blocks"]) == 80
+        check_tree(query, 10560, 2)
+        for t in range(8):
+            for half in range(2):
+                check_tree([30 * (t // 2) + 3 * (t % 2) + half + 6 * lane for lane in range(5)], 32768, 1)
+    assert not any(by_core.values())
 
 
 def _supplies_routed_rows(model, layer, block):
@@ -513,7 +619,7 @@ def test_backbone(wse_backbone_worker, st_device_ids, tmp_path, communication, l
             submissions=submit.call_count,
             elapsed=monotonic() - start,
             sram_bound=max(model.peak_bytes.values()),
-            fixed_and_runtime=(2 << 20) + 43392,
+            fixed_and_runtime=(2 << 20) + POOL_BYTES,
             **audit_sram(model, root / "dispatch"),
         )
         (root / "summary.json").write_text(json.dumps(summary) + "\n")

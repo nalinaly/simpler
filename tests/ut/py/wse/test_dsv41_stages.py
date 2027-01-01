@@ -26,6 +26,14 @@ extern "C" int verify() {
     using namespace dsv41::orchestration;
     using Mode = ddf::Mode;
     using Op = ddf::Operation;
+    using F = ddf::Form;
+    if (ddf::conversion(F::Local, F::Replica) != Op::Broadcast ||
+        ddf::conversion(F::Local, F::Shard) != Op::Scatter ||
+        ddf::conversion(F::Shard, F::Local) != Op::Gather ||
+        ddf::conversion(F::Shard, F::Replica) != Op::AllGather ||
+        ddf::conversion(F::Partial, F::Local) != Op::Reduce ||
+        ddf::conversion(F::Partial, F::Shard) != Op::ReduceScatter ||
+        ddf::conversion(F::Partial, F::Replica) != Op::AllReduce) return -100;
     for (bool exchange : {false, true})
         for (unsigned batches : {1u, 2u}) {
             for (int op : {201, 1,   14,  17,  20, 230, 137, 18,  221, 104, 60,  61,  130,

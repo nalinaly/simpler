@@ -524,7 +524,7 @@ inline void append_segments(
     std::sort(spans.begin(), spans.end(), [](const Region &a, const Region &b) {
         return std::tie(a.slot, a.offset) < std::tie(b.slot, b.offset);
     });
-    // Reorder declarations only. Records still drive the original DMA sequence.
+    // Reorder declarations only. Records still drive the original TSTORE sequence.
     if (!consumed.empty())
         std::stable_partition(spans.begin(), spans.end(), [&](const Region &span) {
             return consumed[span.slot];
@@ -751,7 +751,7 @@ inline Launch prepare(Exchange &exchange, unsigned slots, const std::vector<bool
             }
             hdr.fragments = op.partition(slots - native_slots, split, 4);
         }
-        // The private DMA plan covers every span, including those beyond the Block signature.
+        // The private transfer plan covers every span, including those beyond the Block signature.
         for (const auto &field : data[r].fields) {
             if (op.fields.size() == slots) break;
             op.fields.push_back(field);

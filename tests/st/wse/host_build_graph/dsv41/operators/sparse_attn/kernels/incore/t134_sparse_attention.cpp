@@ -458,15 +458,21 @@ static void merge_sparse_attn(
         pipe_sync();
         tg.block.sync();
     }
-    for (unsigned rd = 0; rd < 8; ++rd) {
-        const unsigned first = 4 * rd;
-        if (phase(7 + 2 * rd)) {
-            if (pe == 0)
-                wse::gather(tg.args, table.output[rd].group, table.output[rd].buffers, sparse_attn_layout::ROUND_BYTES);
+    // In the fused kernel the other four lanes gather round k while
+    // the root consumes k-1. The head barrier retires both operations
+    // before either landing or the tree's relay scratch can be reused.
+    const unsigned lag = phase.id ? 0 : 1;
+    for (unsigned tick = 0; tick < 8 + lag; ++tick) {
+        const bool send = tick < 8 && phase(7 + 2 * tick);
+        if (send && !pe) {
+            const auto &transfer = table.output[tick];
+            wse::gather(tg.args, transfer.group, transfer.buffers, sparse_attn_layout::ROUND_BYTES);
             pipe_sync();
-            tg.group.sync();
         }
-        if (phase(8 + 2 * rd) && tg.rank == root) {
+        if (tick >= lag && phase(8 + 2 * (tick - lag)) && tg.rank == root) {
+            const unsigned rd = tick - lag, first = 4 * rd;
+            const auto *frame =
+                rd % 2 ? reinterpret_cast<float *>(tg.workspace + sparse_attn_layout::QUERY) : gathered_o;
             Vec denominator;
             pto::TEXPANDS(denominator, all_stats[first + pe]);
             for (unsigned k = 0; k < 512; k += 32) {
@@ -474,8 +480,8 @@ static void merge_sparse_attn(
                 pto::TEXPANDS(total, 0.0f);
                 for (unsigned rank = 0; rank < 5; ++rank) {
                     const unsigned lr = table.gathered_rank[rank];
-                    auto *contribution = gathered_o + lr * 4 * 512;
-                    Mem src(contribution + pe * 512 + k);
+                    auto *contribution = frame + lr * 4 * 512;
+                    pto::global_tensor<const float, pto::RowMajor<1, 32>> src(contribution + pe * 512 + k);
                     Vec part;
                     pto::TLOAD(part, src);
                     if (!split_window && rank) pto::TMULS(total, total, all_stats[rank * 32 + first + pe]);
@@ -488,16 +494,9 @@ static void merge_sparse_attn(
                 pto::TSTORE(dest, result);
             }
         }
-        // In split mode the next gather depends on this round's root consumption.
-        if (!phase.id && rd + 1 < 8) {
+        if (send) {
             pipe_sync();
             tg.group.sync();
-            if (pe == 0) {
-                // Reuse the gather landing only after all four root PEs have consumed it.
-                wse::broadcast(tg.args, table.release.group, table.release.buffers, 4u);
-            }
-            pipe_sync();
-            tg.block.sync();
         }
     }
     pipe_sync();

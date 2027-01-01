@@ -65,22 +65,27 @@ each receiving Core and passes it directly to the consuming operators.
 KV projection reads Hidden. Q projection and the Indexer share the same
 QR Tensor, with the Indexer reading slices for 10,240 code bytes and
 320 scale bytes. Attention selects the Query Tensor by producer rank.
-The Host supplies placement and fixed operands. Simpler assigns the
-graph-managed storage and tracks each Tensor through its last reader.
+The Host supplies placement and fixed operands. In the default DistTensor
+mode, Simpler generates the QR and Query relay Tasks and binds each
+receiver's byte counter. K229 sends each distinct Hidden slice directly
+to its KV owner. See the [backbone schedule](multilayers/l0_l39/spec.md#communication-modes)
+for the mapping of each phase.
 
-The L0 through L39 submission reserves 43,392 bytes on each of its 120
-Cores for the graph allocator. Each Core can have one Query and at most
-one of Hidden and QR in a layer. The existing Group tasks and their
-dependencies order layer transitions. Blocks that only join a Group
-barrier have no receiver to write.
+The L0 through L39 submission reserves 512 KiB on each of its 120 Cores
+for the graph allocator. The largest single landing is an 80-rank FP32
+QA row of 409,600 bytes. Each DistTensor layer creates 184 Hidden, QR
+and Query receivers, 88 QA frames and replicas, and 336 KV reduction
+buffers. The 608 allocations per layer share the same static pool.
+Native modes use just the 184 MLA receivers per layer.
 
 Check `l0_l39/summary.json` for the logical count, number of reused
-allocations and peak bytes. The test checks all 7,360 receivers against
+allocations and peak bytes. The test checks all 24,320 DistTensor receivers against
 `dispatch/wse_sram.json` for Core placement, size and pool bounds. For
-overlapping allocations it uses the bound views and completion edges in
-`dispatch/calendar.json` to verify that every previous user completes
-before the next writer. Standalone operator and layer calls can still
-supply packed activation frames.
+overlapping allocations it uses the bound views, local Block order,
+arrival prerequisites and Task joins in `dispatch/calendar.json` to
+check that earlier accesses finish before the next write. A Ready
+notification alone cannot establish that all readers have retired.
+Standalone operator and layer calls can still supply packed activation frames.
 
 ## DSpark verification and drafting
 

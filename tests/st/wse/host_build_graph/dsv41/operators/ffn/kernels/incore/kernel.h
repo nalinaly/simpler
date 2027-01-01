@@ -332,7 +332,7 @@ template <bool Compensated>
 void ffn_entry(int64_t *args) {
     const dsv41::Phase execute(args[6]);
     const unsigned capacity = args[6], pe = get_pe_id(), slot = args[8] >> 8, b = args[10];
-    const bool keep = args[7], root = b % 30 == 0;
+    const bool keep = args[7], packed_only = args[14], root = !packed_only && b % 30 == 0;
     const auto bytes = [&](unsigned index) {
         const auto &t = *reinterpret_cast<const Tensor *>(args[index]);
         return reinterpret_cast<uint8_t *>(t.buffer.addr + t.start_offset);
@@ -380,7 +380,7 @@ void ffn_entry(int64_t *args) {
         if (execute(1)) {
             if (!pe) run_a2a(plan_base + 64, 0, 0);
             pipe_sync();
-            phase.sync();
+            wse::init_block_group(args).sync();
         }
         const uint64_t *counts[4]{};
         unsigned count_index = 0;
@@ -406,34 +406,43 @@ void ffn_entry(int64_t *args) {
             const uint32_t ag_dst_off = pack_off + PackCapStride * capacity;
             const uint32_t bc_dst_off = ag_dst_off + AgDstCapStride * capacity;
             const uint32_t g_dst_off = DynBaseOff;
+            // One Up assignment per rank, with a private AllGather frame.
+            // All four disjoint Up groups can start before slot-zero fanout.
+            if (!down && slot && !pe && *counts[slot - 1]) {
+                const unsigned i = slot - 1;
+                const uint64_t rows = *counts[i];
+                const uint32_t stride = hdr.ag_stride[i];
+                const uint32_t width = (i == 3) ? 64u : 96u;
+                const uint32_t scale_w = width / 32u;
+                {
+                    auto *h = hidden;
+                    for (uint64_t row = 0; row < rows; ++row) {
+                        peer::copy_bytes(at(pack_off) + row * stride, h + row * width, width);
+                        peer::copy_bytes(
+                            at(pack_off) + row * stride + width, h + capacity * width + row * scale_w, scale_w
+                        );
+                    }
+                    pipe_sync();
+                }
+                {
+                    const uint8_t *tbl = at(AgTblOff);
+                    if (hdr.ag_n[i] == 24u) {
+                        const auto &ag = *reinterpret_cast<const Table<24> *>(tbl);
+                        wse::allgather(args, ag.group, ag.buffers, static_cast<uint32_t>(rows * stride));
+                    } else {
+                        const auto &ag = *reinterpret_cast<const Table<36> *>(tbl);
+                        wse::allgather(args, ag.group, ag.buffers, static_cast<uint32_t>(rows * stride));
+                    }
+                }
+                pipe_sync();
+            }
             for (unsigned i = 0; i < 4; ++i) {
                 const uint64_t rows = counts[i] ? *counts[i] : 0;
                 if (!down) {
-                    const uint32_t stride = hdr.ag_stride[i];
-                    const uint32_t width = (i == 3) ? 64u : 96u;
-                    const uint32_t scale_w = width / 32u;
-                    if (slot == i + 1 && rows && !pe) {
-                        auto *h = hidden;
-                        for (uint64_t row = 0; row < rows; ++row) {
-                            peer::copy_bytes(at(pack_off) + row * stride, h + row * width, width);
-                            peer::copy_bytes(
-                                at(pack_off) + row * stride + width, h + capacity * width + row * scale_w, scale_w
-                            );
-                        }
-                        pipe_sync();
-                    }
-                    if (hdr.ag_n[i] && rows && !pe) {
-                        const uint8_t *tbl = at(AgTblOff);
-                        if (hdr.ag_n[i] == 24u) {
-                            const auto &ag = *reinterpret_cast<const Table<24> *>(tbl);
-                            wse::allgather(args, ag.group, ag.buffers, static_cast<uint32_t>(rows * stride));
-                        } else {
-                            const auto &ag = *reinterpret_cast<const Table<36> *>(tbl);
-                            wse::allgather(args, ag.group, ag.buffers, static_cast<uint32_t>(rows * stride));
-                        }
-                    }
-                    pipe_sync();
-                    phase.sync();
+                    const unsigned width = i == 3 ? 64 : 96;
+                    const unsigned scale_w = width / 32;
+                    // The broadcast source is this Core's completed AllGather.
+                    // Each receiving rank has its own counter and destination.
                     if (hdr.bc_n[i] && rows && !pe) {
                         const uint8_t *tbl = at(BcTblBaseOff) + i * BcTblStride;
                         const uint32_t bc_stride = (i == 3) ? SharedPackStride : RoutedPackStride;
@@ -450,8 +459,6 @@ void ffn_entry(int64_t *args) {
                         }
                     }
                     pipe_sync();
-                    phase.sync();
-
                     if (layout.q[i] && rows && !pe) {
                         const uint32_t up_n = (i == 3) ? 36u : 24u;
                         const uint32_t s_pack = (i == 3) ? SharedPackStride : RoutedPackStride;
@@ -510,7 +517,9 @@ void ffn_entry(int64_t *args) {
             );
         }
         pipe_sync();
-        phase.sync();
+        // Up produces only local rows. Other slots can publish while a
+        // slower owner still computes. The per-slot barrier guards scratch reuse.
+        wse::init_block_group(args).sync();
         if (execute(3)) exchange_rows(false);
         down::Expert experts[4]{};
         for (unsigned i = 0; i < 4; ++i) {
@@ -534,16 +543,18 @@ void ffn_entry(int64_t *args) {
         phase.sync();
         if (execute(4)) down::project_entry(experts, pe, capacity);
         pipe_sync();
-        phase.sync();
-        if (execute(5)) exchange_rows(true);
-        phase.sync();
-        if (!execute(6)) return;
-        for (unsigned i = 0; i < 4; ++i) {
-            if (b == 30 * i) {
-                const unsigned rows = *counts[i];
+        if (packed_only) {
+            wse::init_block_group(args).sync();
+        } else {
+            phase.sync();
+            if (execute(5)) exchange_rows(true);
+            phase.sync();
+            if (execute(6) && root) {
+                const unsigned rows = *counts[b / 30];
                 peer::zero_bytes(output + rows * 10240, (capacity - rows) * 10240, pe);
             }
         }
+        if (!execute(6)) return;
         if (keep) {
             if (experts[pe].local) {
                 experts[pe].output = reinterpret_cast<BF *>(packed + (pe % 3) * 1024);

@@ -27,7 +27,7 @@ Page indices and signed positions or IDs retain their four-byte little-endian en
 * L2 and resident L3 bind only the live IDs of each lane, up to 128. The first ID in lane `l` starts at word `1+128(l−1)` of the local header. The page list covers every visible row. L3 borrows the same completed generation.
 * Independent L3 consumes a headerless local segment of at most 128 IDs. Its page count is one plus the highest segment ID divided by 128, rounded down. The two halves each receive an independent record output of 320 bytes per ID.
 
-The token group `16+t` synchronizes before and after paired delivery. PE0 sends 320 bytes per selected row after block synchronization. The head groups 32–47 retain Max AllGather, Mass Gather, PV synchronization, eight output gathers and the release broadcasts between rounds. Empty lanes still participate in the head reductions and final publication on group 2. K26 depends on the published task.
+The token group `16+t` synchronizes before and after paired delivery. PE0 sends 320 bytes per selected row after block synchronization. The head groups 32–47 retain Max AllGather, Mass Gather, PV synchronization and eight output gathers. After PV, even rounds land in `GATHERED_O` and odd rounds use the retired expanded query area. Fused execution overlaps gathering the next four heads with folding the previous four. The head group synchronizes before either area can be overwritten. Split execution consumes each round immediately. Empty lanes still participate in the head reductions and final publication on group 2. K26 depends on the published task.
 
 ## C1 and SWA
 

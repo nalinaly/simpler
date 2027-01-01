@@ -33,7 +33,13 @@ WO-A uses 32 K128 products per PE. Standard accumulation uses
 TMATMUL_MX_ACC after the first product. Compensated accumulation
 uses TwoSum and adds the correction before rounding to BF16.
 The caller binds the chosen variant. MX32 quantization feeds WO-B
-through shared tile registers. After the partial-store barrier, PE 0
+through shared tile registers. Fused DistTensor uses
+`wse::send_columns<64>` to write each FP32 [8,32] accumulator tile
+directly into the correct half of the owner's [8,64] landing. Each
+remote tile contributes only its 1,024 valid bytes. The other half can
+arrive independently. The existing rank-ordered fold waits for the
+complete input. Standalone and split executions retain partial matrices
+in the source workspace. After the partial-store barrier, PE 0
 distributes each row in 256-byte pieces to the 80 owners. The receiving
 PE pair sums ranks 0 through 63 in FP32 and rounds once to BF16. The
 compensated variant uses TwoSum across those ordered partials before the

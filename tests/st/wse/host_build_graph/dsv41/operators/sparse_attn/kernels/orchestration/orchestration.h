@@ -318,7 +318,7 @@ inline uint32_t
 local_offset(unsigned b, const Tensor &v, uint64_t bytes, DataType type = DataType::UINT8, unsigned align = 4);
 
 // The first head keeps its K216 and K221 producers on core 0 when its reduction root moves to core 113.
-// The window DMA reads exactly the distinct physical rows in first-use order.
+// The window transfer reads exactly the distinct physical rows in first-use order.
 inline void bind_relay(
     const FaInputs &f, const std::array<uint32_t, 80> &offsets, CoreTaskArgs &sender, std::array<Tensor, 9> &pieces,
     WseLaunchSpec &launch
@@ -706,7 +706,7 @@ inline void orchestrate(const Groups &graph, const FaInputs &f) {
     // Register publication, head and pair groups in order. All 80 blocks reach publication before K26.
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
-    invocation.launch_spec.set_require_sync_start(true);
+    invocation.launch_spec.set_require_sync_start(phases::mode != ddf::Mode::Distributed);
     if (f.publish) graph(publication, members, true);
     for (unsigned h = 0; h < 16; ++h) {
         launch.group_ids.push_back(HEAD_GROUP_BASE + h);
@@ -762,38 +762,25 @@ inline void prepare_group(const LaneGroup &lanes, const std::array<StatsTable *,
     }
     for (auto *table : tables)
         if (table) table->gathered_rank = rank;
-    auto build = [&](bool root_first, auto field_ptr, auto buffers) {
+    auto build = [&](auto field_ptr, auto buffers) {
         std::array<GroupTable<5> *, 5> dests{};
         for (unsigned i = 0; i < tables.size(); ++i)
-            if (tables[i]) dests[root_first ? rank[i] : i] = &(tables[i]->*field_ptr);
-        write_lane_table(root_first ? ordered : lanes, dests, buffers);
+            if (tables[i]) dests[i] = &(tables[i]->*field_ptr);
+        write_lane_table(lanes, dests, buffers);
     };
 
-    // Statistics and synchronization use lane order. Release and gathers use root-first order.
-    build(false, &StatsTable::lanes, [](uint32_t r, uint32_t b) {
+    // Statistics and synchronization use lane order. Gather tables use root-first order.
+    build(&StatsTable::lanes, [](uint32_t r, uint32_t b) {
         const auto req = wse::allgather_requirements(5, r, 128);
         return wse::CollectiveBuffer{
             b + uint32_t(STAT_SRC), 128, b + uint32_t(ALL_STATS), 640, 0, 0, b + uint32_t(MAX_NOTIFY),
             req.counter_count
         };
     });
-    build(false, &StatsTable::sync, [](uint32_t r, uint32_t b) {
+    build(&StatsTable::sync, [](uint32_t r, uint32_t b) {
         const auto req = wse::allgather_requirements(5, r, 4);
         return wse::CollectiveBuffer{
             b + uint32_t(COMM_ACK), 4, b + uint32_t(COMM_ACK) + 8, 20, 0, 0, b + uint32_t(SYNC_NOTIFY),
-            req.counter_count
-        };
-    });
-    build(true, &StatsTable::release, [](uint32_t r, uint32_t b) {
-        const auto req = wse::broadcast_requirements(5, r, 4);
-        return wse::CollectiveBuffer{
-            r ? 0u : b + uint32_t(COMM_ACK),
-            r ? 0u : 4u,
-            b + uint32_t(COMM_ACK) + 4,
-            4,
-            0,
-            0,
-            req.counter_count ? b + uint32_t(RELEASE_NOTIFY) : 0u,
             req.counter_count
         };
     });
@@ -822,14 +809,14 @@ inline void prepare_group(const LaneGroup &lanes, const std::array<StatsTable *,
         STAT_SRC, STAT_SCRATCH, 128, STAT_SCRATCH, MASS_NOTIFY
     );
 
-    // Each gather reuses the landing area after the four root PEs finish reading the previous round.
+    // After PV the expanded query storage is free. Alternate two receive areas.
     for (unsigned round = 0; round < 8; ++round) {
         const unsigned row = 16 * (round / 2) + 4 * (round % 2);
         gather(
             [round](StatsTable *t) {
                 return &t->output[round];
             },
-            PARTIAL_O + row * ROW_BYTES, GATHERED_O, ROUND_BYTES, RELAY_O, OUTPUT_NOTIFY
+            PARTIAL_O + row * ROW_BYTES, round % 2 ? QUERY : GATHERED_O, ROUND_BYTES, RELAY_O, OUTPUT_NOTIFY
         );
     }
 }
